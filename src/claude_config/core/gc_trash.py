@@ -1,0 +1,602 @@
+"""Transactional .gc-trash/<tx_id>/manifest.json staging, purge, and 4-quadrant crash recovery.
+
+Every manifest state transition uses `transaction.atomic_write()` (write tmp -> fsync(tmp)
+-> os.replace -> fsync(parent)) so directory renames and manifest updates maintain strict
+crash-recovery invariants.
+"""
+from datetime import datetime, timezone
+import hashlib
+import json
+import os
+from pathlib import Path, PurePosixPath
+import re
+import shutil
+import uuid
+
+from .journal import current_owner, owner_status, validate_owner
+from .merge import fingerprint
+from .schema import closed
+from .transaction import PlanStale, atomic_write, private_dir, sync_directory
+
+_TX_ID_RE = re.compile(r'^[0-9a-f]{32}$')
+_RUN_ID_RE = re.compile(r'^[0-9a-f]{32}$')
+_TRASH_NAME_RE = re.compile(r'^[0-9]{4}-([A-Za-z0-9][A-Za-z0-9._-]{0,122})$')
+_VALID_TRASH_CATEGORIES = frozenset(('runs', 'sources', 'releases'))
+_VALID_ENTRY_STATES = frozenset(('planned', 'moving', 'staged', 'deleting', 'deleted'))
+_VALID_TX_STATUSES = frozenset(('staging', 'purging', 'completed'))
+_MANIFEST_KEYS = ('schema_version', 'kind', 'tx_id', 'plan_id', 'created_at', 'owner', 'status', 'entries')
+_ENTRY_KEYS = ('category', 'original_path', 'relative_path', 'trash_name', 'logical_bytes', 'content_fingerprint', 'state')
+
+
+def _file_sha256(path):
+    digest = hashlib.sha256()
+    with Path(path).open('rb') as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b''):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _raise_walk_error(exc):
+    raise exc
+
+
+def directory_content_sha256(root):
+    """Compute a deterministic recursive SHA-256 fingerprint of all files and subdirs under root.
+
+    Refuses any symlink, unreadable subdirectory, or non-regular file inside root.
+    Returns (digest_hex, file_count, total_logical_bytes).
+    """
+    root = Path(root)
+    if root.is_symlink() or not root.is_dir():
+        raise ValueError(f'Expected non-symlink directory: {root}')
+    entries = []
+    file_count = 0
+    total_bytes = 0
+    for parent, directories, files in os.walk(root, followlinks=False, onerror=_raise_walk_error):
+        parent_path = Path(parent)
+        directories.sort()
+        files.sort()
+        for d in directories:
+            child = parent_path / d
+            if child.is_symlink():
+                raise ValueError(f'Refusing symlink directory inside target: {child}')
+            rel = child.relative_to(root).as_posix()
+            entries.append(['dir', rel])
+        for name in files:
+            item = parent_path / name
+            if item.is_symlink():
+                raise ValueError(f'Refusing symlink file inside target: {item}')
+            if not item.is_file():
+                raise ValueError(f'Refusing non-regular entry inside target: {item}')
+            st = item.lstat()
+            rel = item.relative_to(root).as_posix()
+            entries.append(['file', rel, st.st_size, _file_sha256(item)])
+            file_count += 1
+            total_bytes += st.st_size
+    entries.sort()
+    return fingerprint(entries), file_count, total_bytes
+
+
+def _verify_no_symlinks_tree(root):
+    root = Path(root)
+    if root.is_symlink():
+        raise ValueError(f'Refusing symlink in trash: {root}')
+    if not root.is_dir():
+        return
+    for parent, directories, files in os.walk(root, followlinks=False, onerror=_raise_walk_error):
+        parent_path = Path(parent)
+        for name in (*directories, *files):
+            if (parent_path / name).is_symlink():
+                raise ValueError(f'Refusing symlink inside trash tree: {parent_path / name}')
+
+
+def _safe_rmtree(trash_path, tx_dir):
+    trash_path = Path(trash_path)
+    tx_dir_resolved = Path(tx_dir).resolve()
+    if trash_path.is_symlink():
+        raise ValueError(f'Refusing symlink trash target: {trash_path}')
+    if not trash_path.exists():
+        return
+    resolved = trash_path.resolve()
+    if not resolved.is_relative_to(tx_dir_resolved) or resolved == tx_dir_resolved:
+        raise ValueError(f'Trash target escapes transaction directory: {trash_path}')
+    _verify_no_symlinks_tree(trash_path)
+    shutil.rmtree(trash_path)
+
+
+def _inspect_remaining_tree(trash_path):
+    """Best-effort inspection of a trash target after a failed or interrupted rmtree()."""
+    trash_path = Path(trash_path)
+    if not trash_path.exists():
+        return False, 0, None
+    try:
+        fp, _, total_bytes = directory_content_sha256(trash_path)
+        return True, total_bytes, fp
+    except (OSError, ValueError):
+        total = 0
+        try:
+            for parent, _dirs, files in os.walk(trash_path, followlinks=False):
+                for name in files:
+                    try:
+                        total += (Path(parent) / name).lstat().st_size
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+        return True, total, None
+
+
+def _encode_manifest(manifest):
+    return (json.dumps(manifest, ensure_ascii=False, indent=2, sort_keys=True) + '\n').encode('utf-8')
+
+
+def validate_manifest(value, tx_id, state_root):
+    if not isinstance(value, dict):
+        raise ValueError('GC trash manifest must be a JSON object')
+    closed(value, _MANIFEST_KEYS, _MANIFEST_KEYS, 'GC trash manifest')
+    sv = value.get('schema_version')
+    if type(sv) is not int or sv != 1 or value.get('kind') != 'gc-trash-transaction':
+        raise ValueError('Unsupported GC trash manifest schema')
+    if value.get('tx_id') != tx_id:
+        raise ValueError('GC trash manifest tx_id disagrees with directory name')
+    if value.get('status') not in _VALID_TX_STATUSES:
+        raise ValueError('Invalid GC trash manifest status')
+    if not isinstance(value.get('plan_id'), str) or not re.fullmatch(r'[0-9a-f]{64}', value['plan_id']):
+        raise ValueError('Invalid GC trash manifest plan_id')
+    created_at = value.get('created_at')
+    if not isinstance(created_at, str) or not created_at:
+        raise ValueError('Invalid GC trash manifest created_at')
+    datetime.fromisoformat(created_at)
+    validate_owner(value.get('owner'))
+    entries = value.get('entries')
+    if not isinstance(entries, list):
+        raise ValueError('GC trash manifest entries must be a list')
+    state_path = Path(state_root)
+    state_resolved = state_path.resolve()
+    seen_trash = set()
+    seen_rel = set()
+    seen_orig = set()
+    for row in entries:
+        if not isinstance(row, dict):
+            raise ValueError('GC trash manifest entry must be an object')
+        closed(row, _ENTRY_KEYS, _ENTRY_KEYS, 'GC trash manifest entry')
+        category = row.get('category')
+        if category not in _VALID_TRASH_CATEGORIES:
+            raise ValueError(f'Invalid GC trash entry category: {category!r}')
+        rel = row.get('relative_path')
+        if not isinstance(rel, str) or not rel or rel.startswith('/') or '\\' in rel:
+            raise ValueError(f'Invalid GC trash entry relative_path: {rel!r}')
+        rel_parts = PurePosixPath(rel).parts
+        if (
+            len(rel_parts) < 2
+            or any(part in ('', '.', '..') for part in rel_parts)
+            or '/'.join(rel_parts) != rel
+            or rel_parts[0] != category
+        ):
+            raise ValueError(f'GC trash relative_path disagrees with category: {rel!r}')
+        if category == 'runs' and (len(rel_parts) != 2 or not _RUN_ID_RE.fullmatch(rel_parts[1])):
+            raise ValueError(f'Invalid GC trash runs relative_path: {rel!r}')
+        rel_key = rel.lower()
+        if rel_key in seen_rel:
+            raise ValueError(f'Duplicate GC trash entry relative_path: {rel}')
+        seen_rel.add(rel_key)
+
+        trash_name = row.get('trash_name')
+        match = _TRASH_NAME_RE.fullmatch(trash_name) if isinstance(trash_name, str) else None
+        if match is None or trash_name == 'manifest.json' or match.group(1) != rel_parts[-1]:
+            raise ValueError(f'GC trash entry trash_name disagrees with relative_path: {trash_name!r}')
+        trash_key = trash_name.lower()
+        if trash_key in seen_trash:
+            raise ValueError(f'Duplicate GC trash entry name: {trash_name}')
+        seen_trash.add(trash_key)
+
+        if row.get('state') not in _VALID_ENTRY_STATES:
+            raise ValueError(f"Invalid GC trash entry state: {row.get('state')}")
+        orig = row.get('original_path')
+        if not isinstance(orig, str) or not Path(orig).is_absolute():
+            raise ValueError('GC trash original_path must be absolute')
+        orig_path = Path(orig)
+        if '..' in orig_path.parts or orig_path.name != rel_parts[-1]:
+            raise ValueError('GC trash original_path disagrees with relative_path')
+        expected_resolved = state_resolved.joinpath(*rel_parts)
+        expected_lexical = state_path.joinpath(*rel_parts)
+        if orig_path != expected_resolved and orig_path != expected_lexical:
+            raise ValueError('GC trash original_path does not match state_root / relative_path')
+        # Ensure no intermediate component between state_root and original_path is a symlink
+        cur = state_resolved
+        for part in rel_parts:
+            cur = cur / part
+            if cur.is_symlink():
+                raise ValueError(f'GC trash original_path traverses symlink: {cur}')
+        orig_key = str(expected_resolved).lower()
+        if orig_key in seen_orig:
+            raise ValueError(f'Duplicate GC trash entry original_path: {orig}')
+        seen_orig.add(orig_key)
+
+        logical_bytes = row.get('logical_bytes')
+        if type(logical_bytes) is not int or logical_bytes < 0:
+            raise ValueError('Invalid GC trash logical_bytes')
+        if not isinstance(row.get('content_fingerprint'), str) or not re.fullmatch(r'[0-9a-f]{64}', row['content_fingerprint']):
+            raise ValueError('Invalid GC trash content_fingerprint')
+    return value
+
+
+def inspect_trash_transactions(state_root):
+    """Inspect .state/.gc-trash/* and perform 4-quadrant crash-recovery reconciliation.
+
+    Never mutates or deletes anything. Returns:
+      {
+        'resumable': [...],   # Valid exited transactions with zero conflicts -> eligible for explicit resume_purge
+        'snapshots': [...],   # Compact snapshots for plan_identity
+        'warnings': [...],    # Unknown dirs, active tx, conflicts, invalid manifests
+        'blockers': [...],    # Only if .gc-trash itself is a symlink
+      }
+    """
+    state_root = Path(state_root)
+    trash_root = state_root / '.gc-trash'
+    resumable = []
+    snapshots = []
+    warnings = []
+    blockers = []
+
+    if trash_root.is_symlink():
+        blockers.append({
+            'code': 'symlink_gc_trash_dir',
+            'path': ['gc', '.gc-trash'],
+            'reason': '.gc-trash 目录是符号链接，已阻断事务清理。',
+        })
+        return {'resumable': resumable, 'snapshots': snapshots, 'warnings': warnings, 'blockers': blockers}
+
+    if not trash_root.is_dir():
+        return {'resumable': resumable, 'snapshots': snapshots, 'warnings': warnings, 'blockers': blockers}
+
+    try:
+        tx_entries = sorted(trash_root.iterdir(), key=lambda p: p.name)
+    except OSError as exc:
+        blockers.append({
+            'code': 'gc_trash_unreadable',
+            'path': ['gc', '.gc-trash'],
+            'reason': f'无法读取 .gc-trash 目录（{exc}），已阻断 runs 与 trash 清理。',
+        })
+        return {'resumable': resumable, 'snapshots': snapshots, 'warnings': warnings, 'blockers': blockers}
+
+    for tx_dir in tx_entries:
+        if tx_dir.is_symlink() or not tx_dir.is_dir() or not _TX_ID_RE.fullmatch(tx_dir.name):
+            snapshots.append({'tx_id': tx_dir.name, 'state': 'unknown'})
+            warnings.append({
+                'code': 'unknown_gc_trash_entry',
+                'path': ['gc', '.gc-trash', tx_dir.name],
+                'reason': f'发现非标准 .gc-trash 条目 {tx_dir.name}（无有效事务 ID 或为符号链接）；拒绝自动清理，请人工检查。',
+            })
+            continue
+
+        manifest_path = tx_dir / 'manifest.json'
+        if manifest_path.is_symlink() or not manifest_path.is_file():
+            snapshots.append({'tx_id': tx_dir.name, 'state': 'missing_manifest'})
+            warnings.append({
+                'code': 'invalid_gc_trash_manifest',
+                'path': ['gc', '.gc-trash', tx_dir.name],
+                'reason': f'GC 事务目录 .gc-trash/{tx_dir.name} 缺少有效 manifest.json；拒绝自动清理，请人工检查。',
+            })
+            continue
+
+        try:
+            manifest_sha = _file_sha256(manifest_path)
+            manifest = validate_manifest(json.loads(manifest_path.read_bytes()), tx_dir.name, state_root)
+        except (OSError, ValueError) as exc:
+            snapshots.append({'tx_id': tx_dir.name, 'state': 'corrupt_manifest'})
+            warnings.append({
+                'code': 'invalid_gc_trash_manifest',
+                'path': ['gc', '.gc-trash', tx_dir.name],
+                'reason': f'GC 事务清单 .gc-trash/{tx_dir.name}/manifest.json 损坏（{exc}）；拒绝自动清理，请人工检查。',
+            })
+            continue
+
+        proc = owner_status(manifest['owner'])
+        if proc != 'exited':
+            snapshots.append({'tx_id': tx_dir.name, 'manifest_sha256': manifest_sha, 'state': f'owner_{proc}'})
+            warnings.append({
+                'code': 'active_gc_trash_transaction',
+                'path': ['gc', '.gc-trash', tx_dir.name],
+                'reason': f'GC 事务 .gc-trash/{tx_dir.name} 的持有进程状态为 {proc}，跳过清理。',
+            })
+            continue
+
+        expected_children = {'manifest.json'} | {row['trash_name'] for row in manifest['entries']}
+        try:
+            children = sorted(tx_dir.iterdir(), key=lambda p: p.name)
+        except OSError as exc:
+            snapshots.append({'tx_id': tx_dir.name, 'manifest_sha256': manifest_sha, 'state': 'unreadable'})
+            blockers.append({
+                'code': 'gc_trash_unreadable',
+                'path': ['gc', '.gc-trash', tx_dir.name],
+                'reason': f'无法读取 GC 事务目录 .gc-trash/{tx_dir.name}（{exc}），已阻断 runs 与 trash 清理。',
+            })
+            continue
+        unexpected = [p.name for p in children if p.name not in expected_children]
+        if unexpected:
+            snapshots.append({'tx_id': tx_dir.name, 'manifest_sha256': manifest_sha, 'state': 'conflict_unexpected_files'})
+            warnings.append({
+                'code': 'gc_trash_conflict',
+                'path': ['gc', '.gc-trash', tx_dir.name],
+                'reason': f'GC 事务目录 .gc-trash/{tx_dir.name} 包含清单外文件（{", ".join(unexpected[:3])}）；禁止自动清理，请人工核查。',
+            })
+            continue
+
+        reconciled_entries = []
+        tx_conflicts = []
+        purge_bytes = 0
+        for row in manifest['entries']:
+            orig = Path(row['original_path'])
+            trash = tx_dir / row['trash_name']
+            state = row['state']
+
+            if orig.is_symlink() or trash.is_symlink():
+                tx_conflicts.append((row['trash_name'], 'symlink_detected'))
+                continue
+
+            orig_exists = orig.exists()
+            trash_exists = trash.exists()
+
+            if orig_exists and not trash_exists:
+                # Quadrant 1: never moved
+                reconciled_entries.append({**row, 'reconciled': 'untouched'})
+            elif not orig_exists and trash_exists:
+                # Quadrant 2: moved to trash
+                if state in ('moving', 'staged'):
+                    try:
+                        actual_fp, _, actual_bytes = directory_content_sha256(trash)
+                    except (OSError, ValueError) as exc:
+                        tx_conflicts.append((row['trash_name'], f'trash_unreadable:{exc}'))
+                        continue
+                    if actual_fp != row['content_fingerprint']:
+                        tx_conflicts.append((row['trash_name'], 'fingerprint_mismatch_in_trash'))
+                        continue
+                    purge_bytes += actual_bytes
+                    reconciled_entries.append({
+                        **row,
+                        'reconciled': 'ready_to_purge',
+                        'current_bytes': actual_bytes,
+                        'current_content_fingerprint': actual_fp,
+                    })
+                elif state == 'deleting':
+                    try:
+                        _verify_no_symlinks_tree(trash)
+                        actual_fp, _, actual_bytes = directory_content_sha256(trash)
+                    except (OSError, ValueError) as exc:
+                        tx_conflicts.append((row['trash_name'], f'partial_trash_unsafe:{exc}'))
+                        continue
+                    purge_bytes += actual_bytes
+                    reconciled_entries.append({
+                        **row,
+                        'reconciled': 'partial_purge_in_trash',
+                        'current_bytes': actual_bytes,
+                        'current_content_fingerprint': actual_fp,
+                    })
+                else:
+                    tx_conflicts.append((row['trash_name'], f'unexpected_trash_in_state_{state}'))
+            elif orig_exists and trash_exists:
+                # Quadrant 3: both exist -> conflict!
+                tx_conflicts.append((row['trash_name'], 'both_original_and_trash_exist'))
+            else:
+                # Quadrant 4: neither exists
+                if state in ('deleting', 'deleted'):
+                    reconciled_entries.append({**row, 'reconciled': 'already_purged'})
+                else:
+                    tx_conflicts.append((row['trash_name'], f'missing_both_in_state_{state}'))
+
+        if tx_conflicts:
+            detail = '; '.join(f'{name}:{reason}' for name, reason in tx_conflicts[:3])
+            snapshots.append({'tx_id': tx_dir.name, 'manifest_sha256': manifest_sha, 'state': 'conflict', 'conflicts': tx_conflicts})
+            warnings.append({
+                'code': 'gc_trash_conflict',
+                'path': ['gc', '.gc-trash', tx_dir.name],
+                'reason': f'GC 事务 .gc-trash/{tx_dir.name} 对账冲突（{detail}）；禁止自动处理，请人工核查。',
+            })
+            continue
+
+        reconciled_fp = fingerprint({
+            'manifest_sha256': manifest_sha,
+            'entries': [
+                {
+                    'trash_name': e['trash_name'],
+                    'reconciled': e['reconciled'],
+                    'content_fingerprint': e['content_fingerprint'],
+                    'current_content_fingerprint': e.get('current_content_fingerprint'),
+                    'current_bytes': e.get('current_bytes', 0),
+                }
+                for e in reconciled_entries
+            ],
+        })
+        snapshots.append({
+            'tx_id': tx_dir.name,
+            'manifest_sha256': manifest_sha,
+            'state': 'resumable',
+            'fingerprint': reconciled_fp,
+        })
+        resumable.append({
+            'tx_id': tx_dir.name,
+            'tx_dir': str(tx_dir),
+            'manifest_path': str(manifest_path),
+            'manifest_sha256': manifest_sha,
+            'relative_path': f'.gc-trash/{tx_dir.name}',
+            'categories': sorted({e.get('category', 'unknown') for e in reconciled_entries}),
+            'entries': reconciled_entries,
+            'logical_bytes': purge_bytes,
+            'fingerprint': reconciled_fp,
+        })
+
+    return {
+        'resumable': resumable,
+        'snapshots': snapshots,
+        'warnings': warnings,
+        'blockers': blockers,
+    }
+
+
+class TrashTransaction:
+    """Write-ahead transactional directory deletion via .state/.gc-trash/<tx_id>/manifest.json."""
+
+    def __init__(self, state_root, plan_id, targets):
+        self.state_root = Path(state_root)
+        self.trash_root = self.state_root / '.gc-trash'
+        self.tx_id = uuid.uuid4().hex
+        self.tx_dir = self.trash_root / self.tx_id
+        self.manifest_path = self.tx_dir / 'manifest.json'
+        self.manifest = {
+            'schema_version': 1,
+            'kind': 'gc-trash-transaction',
+            'tx_id': self.tx_id,
+            'plan_id': plan_id,
+            'created_at': datetime.now(timezone.utc).isoformat(),
+            'owner': current_owner(),
+            'status': 'staging',
+            'entries': [
+                {
+                    'category': item['category'],
+                    'original_path': str(Path(item['path']).resolve()),
+                    'relative_path': item['relative_path'],
+                    'trash_name': f"{idx:04d}-{Path(item['path']).name}",
+                    'logical_bytes': item['logical_bytes'],
+                    'content_fingerprint': item['fingerprint'],
+                    'state': 'planned',
+                }
+                for idx, item in enumerate(targets, 1)
+            ],
+        }
+
+    def _save_manifest(self):
+        atomic_write(self.manifest_path, _encode_manifest(self.manifest), 0o600)
+
+    def begin(self):
+        private_dir(self.trash_root)
+        private_dir(self.tx_dir)
+        self._save_manifest()
+        sync_directory(self.trash_root)
+        return self.manifest_path
+
+    def stage_entry(self, index, *, verify_fn=None, on_renamed=None, on_synced=None):
+        entry = self.manifest['entries'][index]
+        orig = Path(entry['original_path'])
+        trash_path = self.tx_dir / entry['trash_name']
+        if verify_fn is not None:
+            verify_fn(orig, entry)
+        entry['state'] = 'moving'
+        self._save_manifest()
+        os.rename(orig, trash_path)
+        if on_renamed is not None:
+            on_renamed(entry, trash_path)
+        sync_directory(orig.parent)
+        sync_directory(self.tx_dir)
+        entry['state'] = 'staged'
+        self._save_manifest()
+        if on_synced is not None:
+            on_synced(entry, trash_path)
+        return trash_path
+
+    def purge_staged(self, *, on_deleted=None, on_synced=None, on_partial=None):
+        self.manifest['status'] = 'purging'
+        self._save_manifest()
+        for entry in self.manifest['entries']:
+            if entry['state'] not in ('staged', 'deleting'):
+                continue
+            trash_path = self.tx_dir / entry['trash_name']
+            before_bytes = entry.get('logical_bytes', 0)
+            before_fp = entry.get('content_fingerprint')
+            entry['state'] = 'deleting'
+            self._save_manifest()
+            try:
+                _safe_rmtree(trash_path, self.tx_dir)
+            except BaseException:
+                still_exists, rem_bytes, rem_fp = _inspect_remaining_tree(trash_path)
+                removed_bytes = max(0, before_bytes - rem_bytes) if (not still_exists or rem_fp != before_fp) else 0
+                if on_partial is not None:
+                    on_partial(entry, removed_bytes, rem_bytes, still_exists)
+                raise
+            if on_deleted is not None:
+                on_deleted(entry)
+            sync_directory(self.tx_dir)
+            entry['state'] = 'deleted'
+            self._save_manifest()
+            if on_synced is not None:
+                on_synced(entry)
+        if all(e['state'] == 'deleted' for e in self.manifest['entries']):
+            leftover = [p for p in self.tx_dir.iterdir() if p.name != 'manifest.json']
+            if not leftover:
+                self.manifest['status'] = 'completed'
+                self.manifest_path.unlink()
+                self.tx_dir.rmdir()
+                sync_directory(self.trash_root)
+
+
+def resume_trash_transaction(
+    state_root,
+    tx_id,
+    expected_fingerprint,
+    *,
+    on_entry_started=None,
+    on_entry_partial=None,
+    on_entry_purged=None,
+    on_entry_synced=None,
+):
+    """Verify a reconciled residual .gc-trash/<tx_id> transaction under lock and complete its purge."""
+    inspected = inspect_trash_transactions(state_root)
+    match = next((row for row in inspected['resumable'] if row['tx_id'] == tx_id), None)
+    if match is None or match['fingerprint'] != expected_fingerprint:
+        raise PlanStale(
+            f'残留 GC 事务 {tx_id} 状态已变化或存在冲突，已停止续删。',
+            path=Path(state_root) / '.gc-trash' / tx_id,
+            expected=expected_fingerprint,
+            actual=match['fingerprint'] if match else None,
+            phase='execution',
+        )
+
+    tx_dir = Path(match['tx_dir'])
+    manifest_path = Path(match['manifest_path'])
+    trash_root = Path(state_root) / '.gc-trash'
+    manifest = json.loads(manifest_path.read_bytes())
+    manifest['owner'] = current_owner()
+    manifest['status'] = 'purging'
+    atomic_write(manifest_path, _encode_manifest(manifest), 0o600)
+
+    reconciled_by_name = {e['trash_name']: e for e in match['entries']}
+    reclaimed = 0
+    for entry in manifest['entries']:
+        rec = reconciled_by_name[entry['trash_name']]
+        status = rec['reconciled']
+        if status in ('ready_to_purge', 'partial_purge_in_trash'):
+            trash_path = tx_dir / entry['trash_name']
+            before_bytes = rec.get('current_bytes', 0)
+            before_fp = rec.get('current_content_fingerprint')
+            entry['state'] = 'deleting'
+            atomic_write(manifest_path, _encode_manifest(manifest), 0o600)
+            if on_entry_started is not None:
+                on_entry_started(entry)
+            try:
+                _safe_rmtree(trash_path, tx_dir)
+            except BaseException:
+                still_exists, rem_bytes, rem_fp = _inspect_remaining_tree(trash_path)
+                removed_bytes = max(0, before_bytes - rem_bytes) if (not still_exists or rem_fp != before_fp) else 0
+                if on_entry_partial is not None:
+                    on_entry_partial(entry, removed_bytes, rem_bytes, still_exists)
+                raise
+            purged_bytes = before_bytes
+            reclaimed += purged_bytes
+            if on_entry_purged is not None:
+                on_entry_purged(entry, purged_bytes)
+            sync_directory(tx_dir)
+            entry['state'] = 'deleted'
+            atomic_write(manifest_path, _encode_manifest(manifest), 0o600)
+            if on_entry_synced is not None:
+                on_entry_synced(entry)
+        elif status == 'already_purged':
+            entry['state'] = 'deleted'
+            atomic_write(manifest_path, _encode_manifest(manifest), 0o600)
+
+    # Remove transaction dir once no staged/deleting/partial trash remains
+    leftover = [p for p in tx_dir.iterdir() if p.name != 'manifest.json']
+    if not leftover:
+        manifest_path.unlink()
+        tx_dir.rmdir()
+        sync_directory(trash_root)
+    return reclaimed

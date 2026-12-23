@@ -79,8 +79,9 @@ OWNER_LABELS = {'framework-install': '框架文件', 'resource-baseline': '资�
                 'app-preferences': 'App 偏好', 'native-plugins': '原生插件操作',
                 'prepared-source': '固定来源目录', 'release-record': '基线发布记录',
                 'gc:reports': '历史报告清理', 'gc:runs': '历史运行清理',
+                'gc:gc_trash': '残留事务垃圾清理',
                 'gc:sources': '源码缓存清理', 'gc:releases': '发布记录清理'}
-ACTION_LABELS.update({'compress': '无损压缩'})
+ACTION_LABELS.update({'compress': '无损压缩', 'resume_purge': '续删事务垃圾'})
 STATUS_LABELS = {'passed': '通过', 'blocked': '不通过', 'failed': '失败',
                  'not_verified': '未验证', 'skipped': '未检查', 'warning': '警告',
                  'applied': '已修改', 'unchanged': '无变化', 'planned': '待执行',
@@ -391,7 +392,7 @@ def build_report(raw, *, operation, preview_only=True, manager=None, context=Non
              'checked': [row['id'] for row in checks],
              'unverified': [row for row in checks if row['status'] in ('not_verified', 'skipped')],
              'note': '只检查本次选定配置与资源；未验证会话、账号或资源业务效果。'}
-    results = [{key: row[key] for key in ('path', 'owner', 'action', 'status', 'operation_id', 'kind') if key in row}
+    results = [{key: row[key] for key in ('path', 'owner', 'action', 'status', 'operation_id', 'kind', 'durability') if key in row}
                for row in report.get('results', [])]
     machine = manager.machine if manager else {}
     target = {'machine_id': machine.get('machine_id') or context.get('machine_id'), 'machine_file': context.get('machine_file'),
@@ -598,12 +599,18 @@ def outcome_lines(report):
             gc_info = report.get('gc') or {}
             reclaimed = gc_info.get('reclaimed_bytes', 0)
             executed = gc_info.get('executed') or {}
-            if execution['status'] == 'unchanged' or (executed.get('deleted', 0) == 0 and executed.get('compressed', 0) == 0):
+            total_ops = executed.get('deleted', 0) + executed.get('compressed', 0) + executed.get('resumed_purges', 0)
+            if execution['status'] == 'unchanged' or total_ops == 0:
                 lines = ['清理完成，当前无需删除或压缩项目。']
             else:
-                lines = [
-                    f"清理完成：删除 {executed.get('deleted', 0)} 项，压缩 {executed.get('compressed', 0)} 项，释放 {format_bytes(reclaimed)}。"
-                ]
+                parts = []
+                if executed.get('deleted', 0):
+                    parts.append(f"删除 {executed['deleted']} 项")
+                if executed.get('compressed', 0):
+                    parts.append(f"压缩 {executed['compressed']} 项")
+                if executed.get('resumed_purges', 0):
+                    parts.append(f"续删残留事务 {executed['resumed_purges']} 项")
+                lines = [f"清理完成：{'，'.join(parts)}，释放 {format_bytes(reclaimed)}。"]
         else:
             lines = ['执行完成，未发生配置变化。' if execution['status'] == 'unchanged' else f"执行完成，修改 {report['summary']['applied']} 个文件或原生操作。"]
     elif report['status'] == 'blocked':
@@ -701,18 +708,27 @@ def report_sections(report, *, compact=False):
     if report.get('gc'):
         gc_info = report['gc']
         counts = gc_info.get('counts') or {}
+        policy = gc_info.get('policy') or {}
+        only_list = policy.get('only') or []
         gc_lines = [
             f"计划 ID：{report.get('plan_id') or '-'}",
-            f"报告清理计划：删除 {counts.get('delete', 0)} 项（预计释放 {format_bytes(gc_info.get('estimated_delete_bytes', 0))}），压缩 {counts.get('compress', 0)} 项（待压缩 {format_bytes(gc_info.get('compress_input_bytes', 0))}），保留 {counts.get('kept_reports', 0)} 份。",
+            f"清理范围：{', '.join(only_list) if only_list else '默认'}",
+            f"报告清理计划：删除 {counts.get('delete_reports', counts.get('delete', 0))} 项，压缩 {counts.get('compress', 0)} 项（待压缩 {format_bytes(gc_info.get('compress_input_bytes', 0))}），保留 {counts.get('kept_reports', 0)} 份。",
         ]
         runs_ov = gc_info.get('runs_overview') or {}
+        closure_cnt = len(runs_ov.get('protected_by_closure', []))
         gc_lines.append(
-            f"历史运行（runs）：共 {runs_ov.get('total', 0)} 个（终态 {runs_ov.get('terminal', 0)}，受保护非终态 {len(runs_ov.get('non_terminal', []))}，异常 {len(runs_ov.get('corrupt', []))}）· {runs_ov.get('note', '')}"
+            f"历史运行（runs）：共 {runs_ov.get('total', 0)} 个（计划删除 {counts.get('delete_runs', 0)}，保留 {counts.get('retained_runs', runs_ov.get('retained', 0))}，传递闭包保护 {closure_cnt}，非终态 {len(runs_ov.get('non_terminal', []))}，异常 {len(runs_ov.get('corrupt', []))}）"
         )
         for item in runs_ov.get('non_terminal', []):
             gc_lines.append(
                 f"  需排查 run：{item['run_id']}（status={item['status']}, process={item['process']}）→ {item['hint']}"
             )
+        if counts.get('resume_purge', 0):
+            gc_lines.append(
+                f"残留事务垃圾（.gc-trash）：计划续删 {counts['resume_purge']} 个事务（预计释放 {format_bytes(gc_info.get('resume_purge_bytes', 0))}）。"
+            )
+        gc_lines.append(f"预计释放总计：{format_bytes(gc_info.get('estimated_delete_bytes', 0) + gc_info.get('resume_purge_bytes', 0))}")
         src_ov = gc_info.get('sources_overview') or {}
         if src_ov.get('checked'):
             gc_lines.append(
@@ -720,6 +736,9 @@ def report_sections(report, *, compact=False):
             )
         elif src_ov.get('note'):
             gc_lines.append(f"源码缓存（sources）：{src_ov['note']}")
+        for tx in gc_info.get('trash_transactions', []):
+            if tx.get('status') != 'completed' and tx.get('manifest_path'):
+                gc_lines.append(f"未完成事务清单：{tx['manifest_path']}（状态：{tx.get('status')}）")
         sections.append(('GC 清理计划概况', gc_lines, True))
     if report.get('storage'):
         storage = report['storage']
@@ -953,18 +972,40 @@ def next_steps_lines(report):
         selector_text = (' ' + ' '.join(selectors)) if selectors else ''
         short_id = report['plan_id'][:12]
         lines.append(f"下一步执行：claude-config apply {target_flag}{selector_text} --expect-plan-id {short_id}")
-    if (report.get('operation') == 'gc' and report.get('ready') and report.get('preview_only', True)
-            and report.get('plan_id')):
+    if report.get('operation') == 'gc':
         gc_info = report.get('gc') or {}
-        if gc_info.get('actions'):
+        cli_target = gc_info.get('cli_target') or {}
+        target_args = []
+        if cli_target.get('state_dir'):
+            target_args += ['--state-dir', cli_target['state_dir']]
+        elif cli_target.get('machine'):
+            target_args += ['--machine', cli_target['machine']]
+        unfinished_tx = [
+            tx for tx in gc_info.get('trash_transactions', [])
+            if tx.get('status') != 'completed' and tx.get('manifest_path')
+        ]
+        if unfinished_tx:
+            lines.append('下一步继续清理未完成 GC 事务：' + shlex.join(['claude-config', 'gc', *target_args, '--only', 'trash']))
+        elif report.get('ready') and report.get('preview_only', True) and report.get('plan_id') and gc_info.get('actions'):
             policy = gc_info.get('policy') or {}
-            cmd_parts = ['claude-config', 'gc']
+            cmd_parts = ['claude-config', 'gc', *target_args]
+            only_cats = sorted(policy.get('only') or [])
+            default_only = sorted(['reports', 'runs', 'trash'] + (['sources'] if policy.get('include_unreferenced_sources') else []))
+            if only_cats and only_cats != default_only:
+                for cat in only_cats:
+                    cmd_parts += ['--only', cat]
             if policy.get('keep_reports') != 20:
                 cmd_parts += ['--keep-reports', str(policy['keep_reports'])]
             if policy.get('max_report_age_days') != 14:
                 cmd_parts += ['--max-report-age-days', str(policy['max_report_age_days'])]
             if policy.get('compress_reports'):
                 cmd_parts.append('--compress-reports')
+            if policy.get('keep_runs') != 10:
+                cmd_parts += ['--keep-runs', str(policy['keep_runs'])]
+            if policy.get('include_unreferenced_sources'):
+                cmd_parts.append('--include-unreferenced-sources')
+            if policy.get('keep_releases') not in (None, 2):
+                cmd_parts += ['--keep-releases', str(policy['keep_releases'])]
             cmd_parts += ['--write', '--expect-plan-id', report['plan_id'][:12]]
             lines.append('下一步执行：' + shlex.join(cmd_parts))
     return lines

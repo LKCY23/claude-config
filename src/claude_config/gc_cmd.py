@@ -8,6 +8,7 @@ from .core.gc_plan import (
     DEFAULT_KEEP_REPORTS,
     DEFAULT_KEEP_RUNS,
     DEFAULT_MAX_REPORT_AGE_DAYS,
+    VALID_ONLY_CATEGORIES,
     build_gc_plan,
     execute_gc_plan,
 )
@@ -52,7 +53,9 @@ def _build_parser():
     parser.add_argument('--compress-reports', action='store_true',
                         help='将保留窗口内第 6 份之后的未压缩报告无损转为 .json.gz（保留原修改时间）')
     parser.add_argument('--keep-runs', type=int, default=DEFAULT_KEEP_RUNS,
-                        help=f'每个 (target, scope) 保留最近 K 次终态 run（默认 {DEFAULT_KEEP_RUNS}；Phase 1C 开放清理）')
+                        help=f'每个 (target, scope) 保留最近 K 次终态 run（默认 {DEFAULT_KEEP_RUNS}）')
+    parser.add_argument('--only', action='append', choices=VALID_ONLY_CATEGORIES,
+                        help='仅预览/清理指定类别（可重复：reports、runs、sources、trash）')
     parser.add_argument('--include-unreferenced-sources', action='store_true',
                         help='纳入源码目录只读检查（实际清理将于 Phase 1D 开放）')
     parser.add_argument('--keep-releases', type=int, default=DEFAULT_KEEP_RELEASES,
@@ -76,6 +79,7 @@ def main(argv=None):
     state_root = fallback_state_root()
     machine = None
     machine_file = None
+    cli_target = {}
 
     try:
         args = parser.parse_args(argv)
@@ -87,11 +91,16 @@ def main(argv=None):
         if args.expect_plan_id and not args.write:
             raise UsageError('--expect-plan-id 需与 --write 一起使用。')
 
+        default_machine = Path.home() / '.claude-config-tool/machine.yaml'
+        if args.state_dir is not None:
+            cli_target = {'state_dir': str(args.state_dir.expanduser().absolute())}
+        elif args.machine.expanduser().absolute() != default_machine.expanduser().absolute():
+            cli_target = {'machine': str(args.machine.expanduser().absolute())}
+
         machine_file = str(args.machine.expanduser().absolute()) if args.state_dir is None else None
         state_root, machine = _resolve_state_and_machine(args.machine, args.state_dir)
 
         if args.write:
-            started = True
             raw = execute_gc_plan(
                 state_root,
                 expect_plan_id=args.expect_plan_id,
@@ -101,8 +110,10 @@ def main(argv=None):
                 keep_runs=args.keep_runs,
                 include_unreferenced_sources=args.include_unreferenced_sources,
                 keep_releases=args.keep_releases,
+                only=args.only,
                 out=raw,
             )
+            started = True
         else:
             raw = build_gc_plan(
                 state_root,
@@ -112,17 +123,26 @@ def main(argv=None):
                 keep_runs=args.keep_runs,
                 include_unreferenced_sources=args.include_unreferenced_sources,
                 keep_releases=args.keep_releases,
+                only=args.only,
             )
     except PlanStale as exc:
-        mutated = any(row.get('status') == 'applied' for row in raw.get('results', []))
+        mutated = any(row.get('status') in ('applied', 'started') for row in raw.get('results', []))
         phase = exc.detail.get('phase', 'expect_plan_id')
+        detail = dict(exc.detail)
+        pending_manifests = [
+            tx['manifest_path']
+            for tx in (raw.get('gc') or {}).get('trash_transactions', [])
+            if tx.get('status') != 'completed' and tx.get('manifest_path')
+        ]
+        if pending_manifests:
+            detail['trash_manifests'] = pending_manifests
         if mutated or phase == 'execution':
             started = True
             error = {
                 'code': 'plan_stale',
                 'phase': 'execution',
                 'reason': 'GC 执行中途检测到候选文件已变化；已停止后续操作并保留已完成记录。',
-                'detail': exc.detail,
+                'detail': detail,
                 'exit_code': 2,
             }
         else:
@@ -131,29 +151,52 @@ def main(argv=None):
                 'code': 'plan_stale',
                 'phase': phase,
                 'reason': str(exc),
-                'detail': exc.detail,
+                'detail': detail,
                 'exit_code': 1,
             }
     except (UsageError, SchemaError, ValueError, OSError, yaml.YAMLError, KeyboardInterrupt) as exc:
-        mutated = any(row.get('status') == 'applied' for row in raw.get('results', []))
-        if isinstance(exc, UsageError) and not mutated:
+        mutated = any(row.get('status') in ('applied', 'started') for row in raw.get('results', []))
+        pending_manifests = [
+            tx['manifest_path']
+            for tx in (raw.get('gc') or {}).get('trash_transactions', [])
+            if tx.get('status') != 'completed' and tx.get('manifest_path')
+        ]
+        execution_entered = bool(mutated or pending_manifests or (raw.get('gc') or {}).get('executed'))
+        started = execution_entered
+        blocked_preflight = (
+            isinstance(exc, ValueError)
+            and not execution_entered
+            and bool(raw.get('blockers'))
+        )
+        if blocked_preflight:
             started = False
-        code = (
-            'interrupted' if isinstance(exc, KeyboardInterrupt)
-            else 'invalid_arguments' if isinstance(exc, UsageError)
-            else 'gc_failed'
-        )
-        reason = (
-            str(exc) if isinstance(exc, (UsageError, SchemaError, ValueError))
-            else 'GC 执行被中断；已停止后续操作并保留已完成记录。' if isinstance(exc, KeyboardInterrupt)
-            else 'GC 操作失败；请检查状态目录权限、锁或磁盘空间。'
-        )
-        error = {
-            'code': code,
-            'phase': 'execution' if mutated else 'gc',
-            'reason': reason,
-            'exit_code': 130 if isinstance(exc, KeyboardInterrupt) else 2,
-        }
+            error = None
+        else:
+            code = (
+                'interrupted' if isinstance(exc, KeyboardInterrupt)
+                else 'invalid_arguments' if isinstance(exc, UsageError)
+                else 'gc_failed'
+            )
+            reason = (
+                str(exc) if isinstance(exc, (UsageError, SchemaError, ValueError))
+                else 'GC 执行被中断；已停止后续操作并保留已完成记录。' if isinstance(exc, KeyboardInterrupt)
+                else 'GC 操作失败；请检查状态目录权限、锁或磁盘空间。'
+            )
+            error = {
+                'code': code,
+                'phase': 'execution' if execution_entered else 'gc',
+                'reason': reason,
+                'exit_code': 130 if isinstance(exc, KeyboardInterrupt) else 2,
+            }
+            if pending_manifests:
+                error['detail'] = {'trash_manifests': pending_manifests}
+            if any(row.get('durability') in ('unconfirmed', 'sync_failed') for row in raw.get('results', [])):
+                error.setdefault('detail', {})['durability'] = 'unconfirmed'
+                if error['code'] == 'gc_failed':
+                    error['reason'] = '部分文件已修改，但目录持久化同步（fsync）失败；请核对实际目录状态。'
+
+    if isinstance(raw.get('gc'), dict) and cli_target:
+        raw['gc']['cli_target'] = cli_target
 
     context = {
         'target_label': '本机状态存储清理',

@@ -20,7 +20,9 @@ from .transaction import PlanStale, atomic_write, private_dir, sync_directory
 
 _TX_ID_RE = re.compile(r'^[0-9a-f]{32}$')
 _RUN_ID_RE = re.compile(r'^[0-9a-f]{32}$')
-_TRASH_NAME_RE = re.compile(r'^[0-9]{4}-([A-Za-z0-9][A-Za-z0-9._-]{0,122})$')
+_COMMIT_RE = re.compile(r'^[0-9a-f]{40}$')
+_RELEASE_DIR_RE = re.compile(r'^baseline-[0-9a-f]{40}$')
+_TRASH_NAME_RE = re.compile(r'^[0-9]{4}-(\.fetch-[A-Za-z0-9._-]{1,115}|[A-Za-z0-9][A-Za-z0-9._-]{0,122})$')
 _VALID_TRASH_CATEGORIES = frozenset(('runs', 'sources', 'releases'))
 _VALID_ENTRY_STATES = frozenset(('planned', 'moving', 'staged', 'deleting', 'deleted'))
 _VALID_TX_STATUSES = frozenset(('staging', 'purging', 'completed'))
@@ -90,7 +92,7 @@ def _verify_no_symlinks_tree(root):
                 raise ValueError(f'Refusing symlink inside trash tree: {parent_path / name}')
 
 
-def _safe_rmtree(trash_path, tx_dir):
+def _safe_rmtree(trash_path, tx_dir, *, allow_internal_symlinks=False):
     trash_path = Path(trash_path)
     tx_dir_resolved = Path(tx_dir).resolve()
     if trash_path.is_symlink():
@@ -100,8 +102,46 @@ def _safe_rmtree(trash_path, tx_dir):
     resolved = trash_path.resolve()
     if not resolved.is_relative_to(tx_dir_resolved) or resolved == tx_dir_resolved:
         raise ValueError(f'Trash target escapes transaction directory: {trash_path}')
-    _verify_no_symlinks_tree(trash_path)
+    if allow_internal_symlinks:
+        git_dir = trash_path / '.git'
+        if git_dir.is_symlink():
+            raise ValueError(f'Refusing symlink .git inside trash target: {git_dir}')
+    else:
+        _verify_no_symlinks_tree(trash_path)
     shutil.rmtree(trash_path)
+
+
+def _partial_source_tree_fingerprint(root):
+    """Deterministic fingerprint for a partially-purged source checkout that may contain tracked symlinks."""
+    root = Path(root)
+    if root.is_symlink() or not root.is_dir():
+        raise ValueError(f'Expected non-symlink directory: {root}')
+    if (root / '.git').is_symlink():
+        raise ValueError(f'Refusing symlink .git in trash: {root}')
+    entries = []
+    total_bytes = 0
+    for parent, directories, files in os.walk(root, followlinks=False, onerror=_raise_walk_error):
+        parent_path = Path(parent)
+        directories.sort()
+        files.sort()
+        for d in directories:
+            child = parent_path / d
+            rel = child.relative_to(root).as_posix()
+            if child.is_symlink():
+                entries.append(['symlink', rel, os.readlink(child)])
+            else:
+                entries.append(['dir', rel])
+        for name in files:
+            item = parent_path / name
+            rel = item.relative_to(root).as_posix()
+            if item.is_symlink():
+                entries.append(['symlink', rel, os.readlink(item)])
+            elif item.is_file():
+                st = item.lstat()
+                entries.append(['file', rel, st.st_size, _file_sha256(item)])
+                total_bytes += st.st_size
+    entries.sort()
+    return fingerprint(entries), total_bytes
 
 
 def _inspect_remaining_tree(trash_path):
@@ -176,6 +216,12 @@ def validate_manifest(value, tx_id, state_root):
             raise ValueError(f'GC trash relative_path disagrees with category: {rel!r}')
         if category == 'runs' and (len(rel_parts) != 2 or not _RUN_ID_RE.fullmatch(rel_parts[1])):
             raise ValueError(f'Invalid GC trash runs relative_path: {rel!r}')
+        if category == 'sources':
+            if len(rel_parts) != 3 or (not _COMMIT_RE.fullmatch(rel_parts[2]) and not rel_parts[2].startswith('.fetch-')):
+                raise ValueError(f'Invalid GC trash sources relative_path: {rel!r}')
+        if category == 'releases':
+            if len(rel_parts) != 3 or not _RELEASE_DIR_RE.fullmatch(rel_parts[2]):
+                raise ValueError(f'Invalid GC trash releases relative_path: {rel!r}')
         rel_key = rel.lower()
         if rel_key in seen_rel:
             raise ValueError(f'Duplicate GC trash entry relative_path: {rel}')
@@ -343,9 +389,21 @@ def inspect_trash_transactions(state_root):
                 reconciled_entries.append({**row, 'reconciled': 'untouched'})
             elif not orig_exists and trash_exists:
                 # Quadrant 2: moved to trash
+                rel_parts = PurePosixPath(row['relative_path']).parts
+                is_source_checkout = (
+                    row.get('category') == 'sources'
+                    and len(rel_parts) == 3
+                    and _COMMIT_RE.fullmatch(rel_parts[2]) is not None
+                )
                 if state in ('moving', 'staged'):
                     try:
-                        actual_fp, _, actual_bytes = directory_content_sha256(trash)
+                        if is_source_checkout:
+                            from .gc_reachability import verify_disposable_checkout
+                            verified = verify_disposable_checkout(trash, rel_parts[1], rel_parts[2])
+                            actual_fp = verified['fingerprint']
+                            actual_bytes = verified['logical_bytes']
+                        else:
+                            actual_fp, _, actual_bytes = directory_content_sha256(trash)
                     except (OSError, ValueError) as exc:
                         tx_conflicts.append((row['trash_name'], f'trash_unreadable:{exc}'))
                         continue
@@ -361,8 +419,11 @@ def inspect_trash_transactions(state_root):
                     })
                 elif state == 'deleting':
                     try:
-                        _verify_no_symlinks_tree(trash)
-                        actual_fp, _, actual_bytes = directory_content_sha256(trash)
+                        if is_source_checkout:
+                            actual_fp, actual_bytes = _partial_source_tree_fingerprint(trash)
+                        else:
+                            _verify_no_symlinks_tree(trash)
+                            actual_fp, _, actual_bytes = directory_content_sha256(trash)
                     except (OSError, ValueError) as exc:
                         tx_conflicts.append((row['trash_name'], f'partial_trash_unsafe:{exc}'))
                         continue
@@ -506,7 +567,11 @@ class TrashTransaction:
             entry['state'] = 'deleting'
             self._save_manifest()
             try:
-                _safe_rmtree(trash_path, self.tx_dir)
+                _safe_rmtree(
+                    trash_path,
+                    self.tx_dir,
+                    allow_internal_symlinks=(entry.get('category') == 'sources'),
+                )
             except BaseException:
                 still_exists, rem_bytes, rem_fp = _inspect_remaining_tree(trash_path)
                 removed_bytes = max(0, before_bytes - rem_bytes) if (not still_exists or rem_fp != before_fp) else 0
@@ -573,7 +638,11 @@ def resume_trash_transaction(
             if on_entry_started is not None:
                 on_entry_started(entry)
             try:
-                _safe_rmtree(trash_path, tx_dir)
+                _safe_rmtree(
+                    trash_path,
+                    tx_dir,
+                    allow_internal_symlinks=(entry.get('category') == 'sources'),
+                )
             except BaseException:
                 still_exists, rem_bytes, rem_fp = _inspect_remaining_tree(trash_path)
                 removed_bytes = max(0, before_bytes - rem_bytes) if (not still_exists or rem_fp != before_fp) else 0

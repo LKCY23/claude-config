@@ -732,8 +732,13 @@ def report_sections(report, *, compact=False):
         src_ov = gc_info.get('sources_overview') or {}
         if src_ov.get('checked'):
             gc_lines.append(
-                f"源码缓存（sources）：检查 {src_ov.get('checkouts', 0)} 个 checkout（脏/异常 {src_ov.get('dirty_or_invalid', 0)}）· {src_ov.get('note', '')}"
+                f"源码与发布缓存（sources/releases）：检查 {src_ov.get('checkouts', 0)} 个 checkout"
+                f"（计划删除源码 {counts.get('delete_sources', 0)}、发布记录 {counts.get('delete_releases', 0)}，"
+                f"脏/异常保护 {src_ov.get('dirty_or_invalid', 0)}，活跃租约 {src_ov.get('active_leases', 0)}，"
+                f"宽限租约 {src_ov.get('preview_leases', 0)}）· {src_ov.get('note', '')}"
             )
+            for dirty in src_ov.get('dirty_or_invalid_details', [])[:5]:
+                gc_lines.append(f"  受保护源码：{dirty['relative_path']}（{dirty['reason']}）")
         elif src_ov.get('note'):
             gc_lines.append(f"源码缓存（sources）：{src_ov['note']}")
         for tx in gc_info.get('trash_transactions', []):
@@ -978,8 +983,10 @@ def next_steps_lines(report):
         target_args = []
         if cli_target.get('state_dir'):
             target_args += ['--state-dir', cli_target['state_dir']]
-        elif cli_target.get('machine'):
+        if cli_target.get('machine'):
             target_args += ['--machine', cli_target['machine']]
+        if cli_target.get('config_dir'):
+            target_args += ['--config-dir', cli_target['config_dir']]
         unfinished_tx = [
             tx for tx in gc_info.get('trash_transactions', [])
             if tx.get('status') != 'completed' and tx.get('manifest_path')

@@ -30,6 +30,7 @@ import tempfile
 import time
 
 from .diagnostics import STALE_OTHER_DIR_DAYS, format_bytes, storage_summary
+from .gc_reachability import plan_sources_and_releases_gc, verify_disposable_checkout
 from .gc_trash import (
     TrashTransaction,
     directory_content_sha256,
@@ -47,6 +48,7 @@ from .reporting import (
 )
 from .resources import validate_resource_state
 from .schema import AGENTS, APPS, closed, mapping, require, version
+from .storage_locks import storage_lock
 from .transaction import (
     PlanStale,
     file_fingerprint,
@@ -65,7 +67,7 @@ DEFAULT_KEEP_RELEASES = 2
 
 VALID_ONLY_CATEGORIES = ('reports', 'runs', 'sources', 'trash')
 DEFAULT_ACTIVE_CATEGORIES = ('reports', 'runs', 'trash')
-GC_WRITE_ENABLED_CATEGORIES = frozenset(('reports', 'runs', 'gc_trash'))
+GC_WRITE_ENABLED_CATEGORIES = frozenset(('reports', 'runs', 'gc_trash', 'sources', 'releases'))
 _COMMIT_RE = re.compile(r'^[0-9a-f]{40}$')
 _RUN_ID_RE = re.compile(r'^[0-9a-f]{32}$')
 
@@ -722,18 +724,16 @@ def _inspect_runs(state_root, *, keep_runs, selected, global_root=None):
     runs_resolved = runs_dir if runs_dir.is_symlink() else runs_dir.resolve()
 
     if runs_dir.is_symlink():
+        blk = {
+            'code': 'symlink_runs_dir',
+            'path': ['gc', 'runs'],
+            'reason': 'runs 目录是符号链接，已阻断 runs 与 sources 清理。',
+        }
         if selected:
-            blockers.append({
-                'code': 'symlink_runs_dir',
-                'path': ['gc', 'runs'],
-                'reason': 'runs 目录是符号链接，已阻断 runs 清理。',
-            })
+            blockers.append(blk)
         else:
-            warnings.append({
-                'code': 'symlink_runs_dir',
-                'path': ['gc', 'runs'],
-                'reason': 'runs 目录是符号链接，已跳过检查。',
-            })
+            warnings.append({'code': blk['code'], 'path': blk['path'], 'reason': blk['reason']})
+        sources_blocked_reasons.append(blk)
         return actions, overview, protected_snapshot, warnings, blockers, sources_blocked_reasons, {
             'live_required_by': _base_live_required_by(),
             'has_unreadable_runs': True,
@@ -741,6 +741,7 @@ def _inspect_runs(state_root, *, keep_runs, selected, global_root=None):
             'runs_dir_resolved': runs_resolved,
             'managed_fps': managed_fps,
             'matched_managed_paths': set(),
+            'surviving_runs': [],
         }
 
     if runs_dir.exists() and not runs_dir.is_dir():
@@ -761,6 +762,7 @@ def _inspect_runs(state_root, *, keep_runs, selected, global_root=None):
             'runs_dir_resolved': runs_resolved,
             'managed_fps': managed_fps,
             'matched_managed_paths': set(),
+            'surviving_runs': [],
         }
 
     if not runs_dir.is_dir():
@@ -776,6 +778,7 @@ def _inspect_runs(state_root, *, keep_runs, selected, global_root=None):
             'runs_dir_resolved': runs_resolved,
             'managed_fps': managed_fps,
             'matched_managed_paths': set(),
+            'surviving_runs': [],
         }
 
     valid_runs = {}
@@ -1091,6 +1094,14 @@ def _inspect_runs(state_root, *, keep_runs, selected, global_root=None):
                 'depends_on': live_dep_map.get(rid, []),
             })
 
+    # Every valid run that will survive this GC plan must contribute its `.before` backups
+    # to sources/releases reachability. When `runs` are NOT being deleted in this plan,
+    # ALL valid runs currently on disk survive!
+    surviving_run_ids = (
+        sorted(rid for rid in retained if rid in valid_runs)
+        if (selected and not unique_runs_blockers)
+        else sorted(valid_runs)
+    )
     runs_meta = {
         'live_required_by': live_required_by,
         'has_unreadable_runs': bool(corrupt_runs or unique_runs_blockers),
@@ -1098,6 +1109,7 @@ def _inspect_runs(state_root, *, keep_runs, selected, global_root=None):
         'runs_dir_resolved': runs_resolved,
         'managed_fps': managed_fps,
         'matched_managed_paths': matched_managed_paths,
+        'surviving_runs': [valid_runs[rid] for rid in surviving_run_ids],
     }
     return actions, overview, protected_snapshot, warnings, blockers, sources_blocked_reasons, runs_meta
 
@@ -1141,6 +1153,8 @@ def build_gc_plan(
     only=None,
     now=None,
     global_root=None,
+    config_dir=None,
+    machine_path=None,
 ):
     """Compute a strictly read-only GC plan with action-bound canonical plan_id."""
     if keep_reports < 0 or max_report_age_days < 0 or keep_runs < 0 or keep_releases < 0:
@@ -1201,17 +1215,18 @@ def build_gc_plan(
             global_root=global_root,
         )
     except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
-        if 'runs' in selected_set or 'trash' in selected_set:
+        runs_fail_blk = {
+            'code': 'runs_inspection_failed',
+            'path': ['gc', 'runs'],
+            'reason': f'runs 检查失败（{exc}），已 Fail-Closed 阻断 runs、sources 与 trash 清理。',
+        }
+        if 'runs' in selected_set or 'trash' in selected_set or 'sources' in selected_set or include_unreferenced_sources:
             run_actions = []
             runs_overview = {'total': 0, 'terminal': 0, 'retained': 0, 'protected_by_closure': [], 'broken_recovery_chains': [], 'non_terminal': [], 'corrupt': [], 'write_enabled': True, 'selected': 'runs' in selected_set, 'note': f'runs 检查异常（{exc}）'}
             protected_runs = []
             run_warnings = []
-            run_blockers = [{
-                'code': 'runs_inspection_failed',
-                'path': ['gc', 'runs'],
-                'reason': f'runs 检查失败（{exc}），已 Fail-Closed 阻断 runs 与 trash 清理。',
-            }]
-            sources_blocked_reasons = list(run_blockers)
+            run_blockers = [runs_fail_blk] if ('runs' in selected_set or 'trash' in selected_set) else []
+            sources_blocked_reasons = [runs_fail_blk]
             runs_meta = {
                 'live_required_by': {},
                 'has_unreadable_runs': True,
@@ -1219,6 +1234,7 @@ def build_gc_plan(
                 'runs_dir_resolved': state_root / 'runs',
                 'managed_fps': {},
                 'matched_managed_paths': set(),
+                'surviving_runs': [],
             }
         else:
             run_actions = []
@@ -1230,7 +1246,7 @@ def build_gc_plan(
                 'reason': f'非选中类别 runs 只读检查异常（{exc}），已忽略以保证当前类别可用。',
             }]
             run_blockers = []
-            sources_blocked_reasons = []
+            sources_blocked_reasons = [runs_fail_blk]
             runs_meta = {
                 'live_required_by': {},
                 'has_unreadable_runs': True,
@@ -1238,6 +1254,7 @@ def build_gc_plan(
                 'runs_dir_resolved': state_root / 'runs',
                 'managed_fps': {},
                 'matched_managed_paths': set(),
+                'surviving_runs': [],
             }
 
     if 'runs' in selected_set and has_pending_trash:
@@ -1265,6 +1282,75 @@ def build_gc_plan(
     if 'trash' not in selected_set and 'runs' not in selected_set and trash_info['blockers']:
         for blk in trash_info['blockers']:
             trash_warnings.append({'code': blk['code'], 'path': blk.get('path', []), 'reason': blk['reason']})
+
+    has_resumable_source_or_release_trash = (
+        'trash' in selected_set
+        and any(
+            e.get('category') in ('sources', 'releases')
+            and e.get('reconciled') in ('ready_to_purge', 'partial_purge_in_trash')
+            for tx in trash_info['resumable']
+            for e in tx['entries']
+        )
+    )
+    check_sources = include_unreferenced_sources or ('sources' in selected_set)
+    source_actions = []
+    source_warnings = []
+    source_blockers = []
+    reachability_roots = {}
+    src_plan = None
+    if check_sources or has_resumable_source_or_release_trash:
+        sources_selected = ('sources' in selected_set) and not has_pending_trash
+        if 'sources' in selected_set and has_pending_trash:
+            if trash_info['blockers']:
+                for blk in trash_info['blockers']:
+                    source_blockers.append(blk)
+            elif 'trash' in selected_set and trash_info['resumable']:
+                source_warnings.append({
+                    'code': 'pending_gc_trash_defers_sources',
+                    'path': ['gc', 'sources'],
+                    'reason': '存在待收尾的 .gc-trash 事务；本次仅先续删残留事务，完成后再规划新的 sources/releases 清理。',
+                })
+            else:
+                source_blockers.append({
+                    'code': 'pending_gc_trash_blocks_sources',
+                    'path': ['gc', 'sources'],
+                    'reason': '存在未完成的 .gc-trash 事务；请先运行 claude-config gc --only trash 完成或排查残留事务，再规划 sources 清理。',
+                })
+        src_plan = plan_sources_and_releases_gc(
+            state_root,
+            config_dir=config_dir,
+            machine_path=machine_path,
+            retained_runs=runs_meta.get('surviving_runs', []),
+            keep_releases=keep_releases,
+            now_ts=now_ts,
+            upstream_blockers=sources_blocked_reasons,
+            selected=sources_selected,
+            require_config_dir=has_resumable_source_or_release_trash,
+        )
+        source_actions = src_plan['actions']
+        reachability_roots = src_plan['root_fingerprints']
+        if check_sources:
+            sources_overview = src_plan['overview']
+            source_warnings.extend(src_plan['warnings'])
+            source_blockers.extend(src_plan['blockers'])
+        else:
+            sources_overview = {
+                'checked': False,
+                'checkouts': 0,
+                'dirty_or_invalid': 0,
+                'write_enabled': True,
+                'note': '未启用源码清理；已对残留 .gc-trash 中的源码/发布事务执行可达性与租约保护检查。',
+            }
+    else:
+        sources_overview = {
+            'checked': False,
+            'checkouts': 0,
+            'dirty_or_invalid': 0,
+            'write_enabled': True,
+            'note': '未启用源码清理；可加 --include-unreferenced-sources 或 --only sources 启用完整可达性图检查。',
+        }
+    if sources_blocked_reasons:
+        sources_overview['blocked_reasons'] = sources_blocked_reasons
 
     if 'trash' in selected_set:
         # Unified protection guard: compute transitive dependencies from ALL surviving runs,
@@ -1382,6 +1468,11 @@ def build_gc_plan(
 
         for tx in trash_info['resumable']:
             has_runs_in_tx = any(_staged_run_id(e) is not None for e in tx['entries'])
+            has_src_or_rel_in_tx = any(
+                e.get('category') in ('sources', 'releases')
+                and e.get('reconciled') in ('ready_to_purge', 'partial_purge_in_trash')
+                for e in tx['entries']
+            )
             if has_runs_in_tx and runs_meta['has_unreadable_runs']:
                 trash_blockers.append({
                     'code': 'unreadable_runs_block_trash_purge',
@@ -1429,6 +1520,49 @@ def build_gc_plan(
                     ),
                 })
                 continue
+            # P0-2 guard: staged sources/releases MUST also pass reachability & lease checks before resume_purge!
+            if has_src_or_rel_in_tx:
+                if src_plan is None or src_plan['raw_blockers'] or has_non_resumable_trash:
+                    trash_blockers.append({
+                        'code': 'unreadable_reachability_blocks_trash_purge',
+                        'path': ['gc', '.gc-trash', tx['tx_id']],
+                        'reason': f"可达性根、租约或历史备份校验未通过，无法证明残留源码/发布事务 .gc-trash/{tx['tx_id']} 不再被引用，已阻断续删。",
+                    })
+                    continue
+                protected_src_refs = []
+                for entry in tx['entries']:
+                    if entry.get('category') not in ('sources', 'releases') or entry.get('reconciled') not in ('ready_to_purge', 'partial_purge_in_trash'):
+                        continue
+                    rel_parts = Path(entry['relative_path']).parts
+                    orig_resolved = str(Path(entry['original_path']).resolve())
+                    if entry['category'] == 'sources':
+                        if len(rel_parts) == 3 and rel_parts[2].startswith('.fetch-'):
+                            if src_plan['active_leases'] or orig_resolved in src_plan['protected_staging_dirs']:
+                                protected_src_refs.append(entry['relative_path'])
+                        elif len(rel_parts) == 3:
+                            slug_key = (rel_parts[1].lower(), rel_parts[2].lower())
+                            if slug_key in src_plan['reachable_slugs'] or orig_resolved in src_plan['pinned_paths']:
+                                protected_src_refs.append(entry['relative_path'])
+                    elif entry['category'] == 'releases' and len(rel_parts) == 3:
+                        rel_commit = rel_parts[2].removeprefix('baseline-').lower()
+                        slug_key = (rel_parts[1].lower(), rel_commit)
+                        rel_prefix = orig_resolved.rstrip('/') + '/'
+                        rec_protected = any(
+                            rp == orig_resolved or rp.startswith(rel_prefix)
+                            for rp in src_plan['protected_release_records']
+                        )
+                        if slug_key in src_plan['reachable_slugs'] or rec_protected:
+                            protected_src_refs.append(entry['relative_path'])
+                if protected_src_refs:
+                    trash_blockers.append({
+                        'code': 'trash_entry_required_by_reachability',
+                        'path': ['gc', '.gc-trash', tx['tx_id']],
+                        'reason': (
+                            f"残留事务 .gc-trash/{tx['tx_id']} 中的源码/发布记录现已被可达性根或租约引用"
+                            f"（{', '.join(protected_src_refs[:3])}）；禁止永久续删，请人工核查恢复。"
+                        ),
+                    })
+                    continue
             trash_actions.append({
                 'category': 'gc_trash',
                 'action': 'resume_purge',
@@ -1450,27 +1584,12 @@ def build_gc_plan(
                 ),
             })
 
-    check_sources = include_unreferenced_sources or ('sources' in selected_set)
-    sources_overview = (
-        _inspect_sources_readonly(state_root)
-        if check_sources
-        else {
-            'checked': False,
-            'checkouts': 0,
-            'dirty_or_invalid': 0,
-            'write_enabled': False,
-            'note': '未启用源码清理；可加 --include-unreferenced-sources 进行只读检查（实际清理将于 Phase 1D 开放）。',
-        }
-    )
-    if sources_blocked_reasons:
-        sources_overview['blocked_reasons'] = sources_blocked_reasons
-
     actions = sorted(
-        [*report_actions, *run_actions, *trash_actions],
+        [*report_actions, *run_actions, *source_actions, *trash_actions],
         key=lambda row: (row['category'], row['action'], row['relative_path']),
     )
-    blockers = [*report_blockers, *run_blockers, *trash_blockers]
-    warnings = [*report_warnings, *run_warnings, *trash_warnings]
+    blockers = [*report_blockers, *run_blockers, *source_blockers, *trash_blockers]
+    warnings = [*report_warnings, *run_warnings, *source_warnings, *trash_warnings]
     for item in storage.get('other_directory_details', []):
         if item.get('stale'):
             warnings.append({
@@ -1506,7 +1625,7 @@ def build_gc_plan(
             }
             for row in actions
         ],
-        'reachability_roots': {},
+        'reachability_roots': reachability_roots,
         'protected_runs': protected_runs,
         'pending_transactions': trash_info['snapshots'],
     }
@@ -1550,6 +1669,16 @@ def build_gc_plan(
         elif row['action'] == 'delete' and row['category'] == 'runs':
             delete_bytes += row['logical_bytes']
             reason = f'终态运行超出每 scope 最近 {keep_runs} 次保留窗口且未被恢复依赖闭包引用，纳入事务化清理计划。'
+        elif row['action'] == 'delete' and row['category'] == 'sources':
+            delete_bytes += row['logical_bytes']
+            if row.get('staging_dir'):
+                reason = '残留的 .fetch-* 暂存目录且当前无活跃租约保护，纳入事务化清理计划。'
+            else:
+                prov = row.get('provenance', 'legacy_verified_checkout')
+                reason = f'不可达源码检出且已通过 6 项正向白名单门禁（{prov}），纳入事务化清理计划。'
+        elif row['action'] == 'delete' and row['category'] == 'releases':
+            delete_bytes += row['logical_bytes']
+            reason = f'发布记录超出最近 {keep_releases} 个与 7 天宽限期且未被任何当前或历史可恢复配置引用，纳入事务化清理计划。'
         elif row['action'] == 'resume_purge':
             resume_purge_bytes += row['logical_bytes']
             reason = f"已完成 4 象限崩溃对账且持有进程已退出，纳入显式续删计划（.gc-trash/{row['tx_id']}）。"
@@ -1579,6 +1708,8 @@ def build_gc_plan(
     report_delete_count = sum(1 for row in actions if row['category'] == 'reports' and row['action'] == 'delete')
     compress_count = sum(1 for row in actions if row['action'] == 'compress')
     run_delete_count = sum(1 for row in actions if row['category'] == 'runs' and row['action'] == 'delete')
+    source_delete_count = sum(1 for row in actions if row['category'] == 'sources' and row['action'] == 'delete')
+    release_delete_count = sum(1 for row in actions if row['category'] == 'releases' and row['action'] == 'delete')
     resume_count = sum(1 for row in actions if row['action'] == 'resume_purge')
 
     return {
@@ -1593,13 +1724,15 @@ def build_gc_plan(
         'storage': storage,
         'gc': {
             'policy': policy,
-            'phase': '1A+1B+1C',
+            'phase': '1A+1B+1C+1D',
             'write_enabled_categories': sorted(GC_WRITE_ENABLED_CATEGORIES),
             'actions': actions,
             'counts': {
-                'delete': report_delete_count + run_delete_count,
+                'delete': report_delete_count + run_delete_count + source_delete_count + release_delete_count,
                 'delete_reports': report_delete_count,
                 'delete_runs': run_delete_count,
+                'delete_sources': source_delete_count,
+                'delete_releases': release_delete_count,
                 'compress': compress_count,
                 'resume_purge': resume_count,
                 'kept_reports': len(kept_reports),
@@ -1727,13 +1860,10 @@ def execute_gc_plan(
     now=None,
     out=None,
     global_root=None,
+    config_dir=None,
+    machine_path=None,
 ):
-    """Acquire execution locks, re-verify canonical plan_id, and execute Phase 1B+1C GC actions.
-
-    If `out` dict is provided, `plan_id`, `results`, `reclaimed_bytes`, `executed`, and
-    `trash_transaction` are updated incrementally on every step so mid-execution errors
-    or interruptions never lose applied or staged state.
-    """
+    """Acquire locks in fixed order (global -> state execution -> storage LOCK_EX), re-verify plan_id, and execute GC."""
     plan_id_matches('0' * 64, expect_plan_id, strict_format=True)
     state_root = _check_no_symlink_ancestors(state_root)
     if not state_root.is_dir():
@@ -1745,7 +1875,7 @@ def execute_gc_plan(
     else:
         global_root = private_dir(Path(global_root))
 
-    with interruption_handlers(), lock(global_root / 'execution.lock'), lock(locks_dir / 'execution.lock'):
+    with interruption_handlers(), lock(global_root / 'execution.lock'), lock(locks_dir / 'execution.lock'), storage_lock(state_root, exclusive=True):
         plan = build_gc_plan(
             state_root,
             keep_reports=keep_reports,
@@ -1757,6 +1887,8 @@ def execute_gc_plan(
             only=only,
             now=now,
             global_root=global_root,
+            config_dir=config_dir,
+            machine_path=machine_path,
         )
         if not plan_id_matches(plan['plan_id'], expect_plan_id):
             raise PlanStale(
@@ -1774,7 +1906,15 @@ def execute_gc_plan(
         results = []
         plan['results'] = results
         plan['gc']['reclaimed_bytes'] = 0
-        plan['gc']['executed'] = {'deleted': 0, 'deleted_reports': 0, 'deleted_runs': 0, 'compressed': 0, 'resumed_purges': 0}
+        plan['gc']['executed'] = {
+            'deleted': 0,
+            'deleted_reports': 0,
+            'deleted_runs': 0,
+            'deleted_sources': 0,
+            'deleted_releases': 0,
+            'compressed': 0,
+            'resumed_purges': 0,
+        }
         plan['gc']['trash_transactions'] = []
         if out is not None:
             out.clear()
@@ -1782,6 +1922,7 @@ def execute_gc_plan(
 
         report_actions = [row for row in plan['gc']['actions'] if row['category'] == 'reports']
         run_actions = [row for row in plan['gc']['actions'] if row['category'] == 'runs']
+        source_actions = [row for row in plan['gc']['actions'] if row['category'] in ('sources', 'releases')]
         trash_actions = [row for row in plan['gc']['actions'] if row['category'] == 'gc_trash']
 
         for row in plan['gc']['actions']:
@@ -2029,5 +2170,123 @@ def execute_gc_plan(
                         res_row['durability'] = 'sync_failed'
                 raise
             tx_record['status'] = 'completed'
+
+        # 4. Sources & Releases (executed AFTER runs; transactional WAL staging + full re-verification under LOCK_EX)
+        if source_actions:
+            sources_dir = state_root / 'sources'
+            releases_dir = state_root / 'releases'
+            tx_src = TrashTransaction(state_root, plan['plan_id'], source_actions)
+            manifest_path = tx_src.begin()
+            tx_src_record = {
+                'tx_id': tx_src.tx_id,
+                'manifest_path': str(manifest_path),
+                'status': 'staging',
+            }
+            plan['gc']['trash_transactions'].append(tx_src_record)
+            action_by_trash = {
+                entry['trash_name']: row
+                for entry, row in zip(tx_src.manifest['entries'], source_actions)
+            }
+
+            def verify_source_or_release_before_stage(orig, entry):
+                row = action_by_trash[entry['trash_name']]
+                if row['category'] == 'sources':
+                    _ensure_within(sources_dir, orig)
+                    if row.get('staging_dir'):
+                        actual_fp, _, _ = directory_content_sha256(orig)
+                    else:
+                        try:
+                            verified = verify_disposable_checkout(orig, row['slug'], row['commit'], expected_repo=row.get('repo'))
+                        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                            raise PlanStale(
+                                f'Source checkout failed re-verification before deletion ({exc})',
+                                path=orig,
+                                expected=entry['content_fingerprint'],
+                                actual=None,
+                                phase='execution',
+                            ) from exc
+                        actual_fp = verified['fingerprint']
+                else:
+                    _ensure_within(releases_dir, orig)
+                    actual_fp, _, _ = directory_content_sha256(orig)
+                if actual_fp != entry['content_fingerprint']:
+                    raise PlanStale(
+                        f"{row['category']} directory changed during GC execution",
+                        path=orig,
+                        expected=entry['content_fingerprint'],
+                        actual=actual_fp,
+                        phase='execution',
+                    )
+
+            src_rows = {}
+            for idx, row in enumerate(source_actions):
+                def _on_src_renamed(entry, _trash_path, _row=row):
+                    res_row = {
+                        'path': _row['path'],
+                        'owner': f"gc:{_row['category']}",
+                        'action': 'delete',
+                        'status': 'started',
+                        'durability': 'unconfirmed',
+                    }
+                    results.append(res_row)
+                    src_rows[entry['trash_name']] = res_row
+
+                def _on_src_staged_synced(entry, _trash_path):
+                    res_row = src_rows.get(entry['trash_name'])
+                    if res_row is not None:
+                        res_row.pop('durability', None)
+
+                try:
+                    tx_src.stage_entry(
+                        idx,
+                        verify_fn=verify_source_or_release_before_stage,
+                        on_renamed=_on_src_renamed,
+                        on_synced=_on_src_staged_synced,
+                    )
+                except OSError:
+                    entry = tx_src.manifest['entries'][idx]
+                    res_row = src_rows.get(entry['trash_name'])
+                    if res_row is not None and res_row.get('durability') == 'unconfirmed':
+                        res_row['durability'] = 'sync_failed'
+                    raise
+
+            tx_src_record['status'] = 'purging'
+
+            def on_src_purged(entry):
+                res_row = src_rows.get(entry['trash_name'])
+                if res_row is not None:
+                    res_row['status'] = 'applied'
+                    res_row['durability'] = 'unconfirmed'
+                plan['gc']['reclaimed_bytes'] += entry['logical_bytes']
+                plan['gc']['executed']['deleted'] += 1
+                if entry['category'] == 'sources':
+                    plan['gc']['executed']['deleted_sources'] += 1
+                else:
+                    plan['gc']['executed']['deleted_releases'] += 1
+
+            def on_src_purge_partial(entry, removed_bytes, _rem_bytes, _still_exists):
+                if removed_bytes > 0:
+                    plan['gc']['reclaimed_bytes'] += removed_bytes
+                res_row = src_rows.get(entry['trash_name'])
+                if res_row is not None:
+                    res_row['durability'] = 'partial_delete'
+
+            def on_src_purge_synced(entry):
+                res_row = src_rows.get(entry['trash_name'])
+                if res_row is not None:
+                    res_row.pop('durability', None)
+
+            try:
+                tx_src.purge_staged(
+                    on_deleted=on_src_purged,
+                    on_synced=on_src_purge_synced,
+                    on_partial=on_src_purge_partial,
+                )
+            except OSError:
+                for res_row in src_rows.values():
+                    if res_row.get('durability') == 'unconfirmed':
+                        res_row['durability'] = 'sync_failed'
+                raise
+            tx_src_record['status'] = 'completed'
 
         return plan

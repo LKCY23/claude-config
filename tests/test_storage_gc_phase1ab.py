@@ -213,6 +213,7 @@ class Phase1AStorageDiagnosticsTests(unittest.TestCase):
 
     def test_gc_preview_is_readonly_and_does_not_mutate_git_index(self):
         with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / 'catalogs.yaml').write_text('schema_version: 1\ncatalogs: {}\n', encoding='utf-8')
             state = Path(tmp) / '.state'
             (state / 'reports').mkdir(parents=True)
             tmp_git = Path(tmp) / 'checkout-init'

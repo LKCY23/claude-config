@@ -105,7 +105,7 @@ def _canonical_path_str(path):
     p = Path(path).expanduser().absolute()
     if '..' in p.parts:
         raise ValueError(f'Path cannot contain parent traversal: {path}')
-    return str(p.resolve()) if p.parent.exists() else str(p)
+    return str(p.resolve())
 
 
 @contextmanager

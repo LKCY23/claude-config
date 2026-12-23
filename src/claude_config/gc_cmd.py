@@ -46,6 +46,7 @@ def _build_parser():
     )
     parser.add_argument('--machine', type=Path, default=Path.home() / '.claude-config-tool/machine.yaml')
     parser.add_argument('--state-dir', type=Path, help='显式指定状态目录（优先于 machine.yaml）')
+    parser.add_argument('--config-dir', type=Path, help='显式指定配置仓库目录（配合 --state-dir 用于 sources 可达性检查）')
     parser.add_argument('--keep-reports', type=int, default=DEFAULT_KEEP_REPORTS,
                         help=f'保留窗口：至少保留最近 N 份报告（默认 {DEFAULT_KEEP_REPORTS}）')
     parser.add_argument('--max-report-age-days', type=int, default=DEFAULT_MAX_REPORT_AGE_DAYS,
@@ -57,7 +58,7 @@ def _build_parser():
     parser.add_argument('--only', action='append', choices=VALID_ONLY_CATEGORIES,
                         help='仅预览/清理指定类别（可重复：reports、runs、sources、trash）')
     parser.add_argument('--include-unreferenced-sources', action='store_true',
-                        help='纳入源码目录只读检查（实际清理将于 Phase 1D 开放）')
+                        help='启用完整可达性图分析，纳入不可达的 sources 与超窗 releases')
     parser.add_argument('--keep-releases', type=int, default=DEFAULT_KEEP_RELEASES,
                         help=f'清理 sources 时每个 repo 额外保留最近 R 个发布记录（默认 {DEFAULT_KEEP_RELEASES}）')
     parser.add_argument('--write', action='store_true',
@@ -92,13 +93,23 @@ def main(argv=None):
             raise UsageError('--expect-plan-id 需与 --write 一起使用。')
 
         default_machine = Path.home() / '.claude-config-tool/machine.yaml'
+        explicit_machine = args.machine.expanduser().absolute() != default_machine.expanduser().absolute()
         if args.state_dir is not None:
             cli_target = {'state_dir': str(args.state_dir.expanduser().absolute())}
-        elif args.machine.expanduser().absolute() != default_machine.expanduser().absolute():
+            if explicit_machine:
+                cli_target['machine'] = str(args.machine.expanduser().absolute())
+        elif explicit_machine:
             cli_target = {'machine': str(args.machine.expanduser().absolute())}
+        if args.config_dir is not None:
+            cli_target['config_dir'] = str(args.config_dir.expanduser().absolute())
 
-        machine_file = str(args.machine.expanduser().absolute()) if args.state_dir is None else None
+        machine_file = str(args.machine.expanduser().absolute()) if (args.state_dir is None or explicit_machine) else None
         state_root, machine = _resolve_state_and_machine(args.machine, args.state_dir)
+        config_dir = (
+            args.config_dir.expanduser().absolute()
+            if args.config_dir is not None
+            else (Path(machine['config_dir']).expanduser().absolute() if machine and machine.get('config_dir') else None)
+        )
 
         if args.write:
             raw = execute_gc_plan(
@@ -112,6 +123,8 @@ def main(argv=None):
                 keep_releases=args.keep_releases,
                 only=args.only,
                 out=raw,
+                config_dir=config_dir,
+                machine_path=machine_file,
             )
             started = True
         else:
@@ -124,6 +137,8 @@ def main(argv=None):
                 include_unreferenced_sources=args.include_unreferenced_sources,
                 keep_releases=args.keep_releases,
                 only=args.only,
+                config_dir=config_dir,
+                machine_path=machine_file,
             )
     except PlanStale as exc:
         mutated = any(row.get('status') in ('applied', 'started') for row in raw.get('results', []))

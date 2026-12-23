@@ -8,6 +8,7 @@ import sys
 from .baseline_cmd import inspect_baselines
 from .core.app_manager import AppProfileManager
 from .core.data_repo import inspect_repo
+from .core.diagnostics import STORAGE_NOTICE_THRESHOLD_BYTES, bounded_storage_probe, format_bytes
 from .core.execution_context import progress
 from .core.machine_profiles import MachineProfiles
 from .core.manager import ProfileManager
@@ -255,12 +256,15 @@ def inspect_status(machine_path, *, agent_filter=None, app_filter=None, fetch=Fa
         for app in selected_apps
     ]
     plannable = sum(1 for _, _, profile_name, _ in specs if profile_name)
-    if plannable > 1:
-        with ThreadPoolExecutor(max_workers=min(4, len(specs))) as pool:
+    if plannable > 0:
+        with ThreadPoolExecutor(max_workers=min(5, len(specs) + 1)) as pool:
+            storage_future = pool.submit(bounded_storage_probe, state_root)
             futures = [pool.submit(copy_context().run, _inspect_one, spec) for spec in specs]
             targets = [future.result() for future in futures]
+            storage_probe = storage_future.result()
     else:
         targets = [_inspect_one(spec) for spec in specs]
+        storage_probe = bounded_storage_probe(state_root)
 
     counts = {'synced': 0, 'pending': 0, 'conflict': 0, 'blocked': 0, 'error': 0}
     for item in targets:
@@ -273,6 +277,7 @@ def inspect_status(machine_path, *, agent_filter=None, app_filter=None, fetch=Fa
         'machine_id': machine['machine_id'],
         'machine_file': str(machine_file),
         'state_root': str(state_root),
+        'storage': storage_probe,
         'mismatches': list(profiles.mismatches),
         'data_repo': data_repo,
         'baselines': {
@@ -388,6 +393,20 @@ def render_status(report, *, color=False):
         status_badge, detail = _describe_target(item, color=color)
         lines.append(f"  {status_badge}  {pad_display(target_label, label_w)} — {detail}")
 
+    storage = report.get('storage') or {}
+    if storage.get('status') == 'checked' and storage.get('exceeds_threshold'):
+        top = storage.get('top_categories') or []
+        breakdown = ' / '.join(f"{row['category']} {format_bytes(row['logical_bytes'])}" for row in top)
+        detail = f'（{breakdown}）' if breakdown else ''
+        lines.append('')
+        lines.append(
+            style(
+                f"⚠ 本机状态目录 .state 已占用 {format_bytes(storage['total_logical_bytes'])}{detail}，可运行 claude-config gc 预览清理",
+                'warning',
+                color=color,
+            )
+        )
+
     hints = []
     if data_repo.get('is_git') and (data_repo.get('dirty') or data_repo.get('ahead', 0) > 0):
         hints.append('claude-config data publish')
@@ -402,6 +421,8 @@ def render_status(report, *, color=False):
             hints.append(item['hint'])
     if any(item['state'] == 'pending' for item in report['targets']):
         hints.append('claude-config sync')
+    if storage.get('status') == 'checked' and storage.get('exceeds_threshold'):
+        hints.append('claude-config gc')
     lines.extend(next_steps(hints, color=color))
     return '\n'.join(lines)
 

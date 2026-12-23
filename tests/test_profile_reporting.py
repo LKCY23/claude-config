@@ -17,7 +17,9 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 from claude_config import profile as profile_config
 from claude_config.core.merge import MergePlan
-from claude_config.core.reporting import build_report, encode_json, exit_code, render_text, save_report
+from claude_config.core.reporting import (
+    build_report, encode_json, exit_code, public_report_v1, render_text, save_report,
+)
 from claude_config.core.report_viewer import ReportTree, show_report, terminal_interactive, wrapped_lines
 from claude_config.core.transaction import FileChange, FilePlan, atomic_write
 import test_profile_manager as fixtures
@@ -51,7 +53,10 @@ class ReportTests(unittest.TestCase):
     def test_private_saved_json_is_exact_public_report(self):
         report = save_report(sample(), self.root / 'state')
         path = Path(report['artifacts']['json_path'])
-        self.assertEqual(json.loads(path.read_text()), report)
+        saved = json.loads(path.read_text())
+        self.assertNotIn('results', saved['execution'])
+        self.assertTrue(saved['execution'].get('results_deduplicated'))
+        self.assertEqual(public_report_v1(saved), report)
         self.assertEqual(path.stat().st_mode & 0o777, 0o600)
         self.assertEqual(path.parent.stat().st_mode & 0o777, 0o700)
         self.assertIn(str(path), render_text(report))
@@ -290,7 +295,9 @@ class ReportCliTests(unittest.TestCase):
             self.assertEqual(code, 0, output)
             if extra == ['--format', 'json']:
                 report = json.loads(output)
-                self.assertEqual(json.loads(Path(report['artifacts']['json_path']).read_text()), report)
+                saved = json.loads(Path(report['artifacts']['json_path']).read_text())
+                self.assertNotIn('results', saved['execution'])
+                self.assertEqual(public_report_v1(saved), report)
             else:
                 self.assertIn('完整 JSON：', output)
                 self.assertIn('默认模型', output)

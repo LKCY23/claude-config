@@ -1,4 +1,5 @@
 """Bounded, read-only operational evidence; never collect credentials or sessions."""
+from datetime import datetime, timezone
 from importlib import metadata
 from pathlib import Path
 import json
@@ -7,7 +8,86 @@ import plistlib
 import re
 import subprocess
 import sys
+import time
 from urllib.parse import unquote, urlsplit
+
+
+STORAGE_NOTICE_THRESHOLD_BYTES = 1024 * 1024 * 1024  # 1 GiB
+STALE_OTHER_DIR_DAYS = 30
+
+STORAGE_POLICIES = {
+    'managed': 'current-management-state',
+    'managed-apps': 'current-management-state',
+    'resource-baselines': 'required-for-current-drift-review-and-recovery',
+    'locks': 'runtime-execution-locks',
+    'run-reconciliations': 'historical-failure-reconciliation-proofs',
+    'releases': 'baseline-release-records-check-references-before-removal',
+    'runs': 'review-run-status-before-retiring-recovery-evidence',
+    'reports': 'completed-reports-eligible-for-explicit-retention-policy',
+    'resource-reviews': 'conflict-review-artifacts-eligible-for-explicit-retention-policy',
+    'sources': 'pinned-sources-check-current-references-before-removal',
+}
+
+_INTERNAL_STATE_DIRS = frozenset(('.gc-trash',))
+
+
+def format_bytes(num_bytes):
+    value = float(max(0, int(num_bytes)))
+    for unit in ('B', 'KiB', 'MiB', 'GiB', 'TiB'):
+        if value < 1024.0 or unit == 'TiB':
+            return f'{int(value)} B' if unit == 'B' else f'{value:.2f} {unit}'
+        value /= 1024.0
+    return f'{int(num_bytes)} B'
+
+
+def _walk_dir_stats(path, *, deadline=None):
+    """Recursively measure non-symlink files, logical bytes, and max mtime with optional cooperative deadline."""
+    path = Path(path)
+    if not path.is_dir() or path.is_symlink():
+        return 0, 0, None, False
+    count = 0
+    size = 0
+    ticks = 0
+    try:
+        max_mtime = path.lstat().st_mtime
+    except OSError:
+        return 0, 0, None, False
+    for parent, directories, files in os.walk(path, followlinks=False):
+        parent_path = Path(parent)
+        kept_dirs = []
+        for d in directories:
+            ticks += 1
+            if deadline is not None and (ticks & 0xFF) == 0 and time.monotonic() >= deadline:
+                return count, size, max_mtime, True
+            child = parent_path / d
+            if child.is_symlink():
+                continue
+            try:
+                st = child.lstat()
+                if st.st_mtime > max_mtime:
+                    max_mtime = st.st_mtime
+            except OSError:
+                continue
+            kept_dirs.append(d)
+        directories[:] = kept_dirs
+        for filename in files:
+            ticks += 1
+            if deadline is not None and (ticks & 0xFF) == 0 and time.monotonic() >= deadline:
+                return count, size, max_mtime, True
+            item = parent_path / filename
+            if item.is_symlink():
+                continue
+            try:
+                st = item.lstat()
+            except OSError:
+                continue
+            if not item.is_file():
+                continue
+            count += 1
+            size += st.st_size
+            if st.st_mtime > max_mtime:
+                max_mtime = st.st_mtime
+    return count, size, max_mtime, False
 
 
 def tool_identity():
@@ -28,28 +108,155 @@ def tool_identity():
     return result
 
 
-def storage_summary(root):
-    policies = {'managed': 'current-management-state', 'managed-apps': 'current-management-state',
-                'resource-baselines': 'required-for-current-drift-review-and-recovery',
-                'runs': 'review-run-status-before-retiring-recovery-evidence',
-                'reports': 'completed-reports-eligible-for-explicit-retention-policy',
-                'sources': 'pinned-sources-check-current-references-before-removal'}
+def storage_summary(root, *, now=None, stale_days=STALE_OTHER_DIR_DAYS):
+    now_ts = time.time() if now is None else (now.timestamp() if isinstance(now, datetime) else float(now))
     rows = []
     root = Path(root)
-    for name, policy in policies.items():
+    total_files = 0
+    total_bytes = 0
+    for name, policy in STORAGE_POLICIES.items():
         path = root / name
-        count = size = 0
-        if path.is_dir() and not path.is_symlink():
-            for parent, directories, files in os.walk(path, followlinks=False):
-                directories[:] = [d for d in directories if not (Path(parent) / d).is_symlink()]
-                for filename in files:
-                    item = Path(parent) / filename
-                    if item.is_file() and not item.is_symlink():
-                        count += 1
-                        size += item.stat().st_size
+        count, size, _, _ = _walk_dir_stats(path)
+        total_files += count
+        total_bytes += size
         rows.append({'category': name, 'files': count, 'logical_bytes': size, 'retention': policy})
-    return {'root': str(root), 'categories': rows, 'automatic_deletion': False,
-            'other_directories': sorted(p.name for p in root.iterdir() if p.is_dir() and p.name not in policies) if root.is_dir() else []}
+
+    other_names = []
+    other_details = []
+    top_level_files = []
+    pending_gc_trash = []
+
+    if root.is_dir() and not root.is_symlink():
+        for entry in sorted(root.iterdir(), key=lambda p: p.name):
+            if entry.is_symlink():
+                continue
+            if entry.is_dir():
+                if entry.name in STORAGE_POLICIES:
+                    continue
+                if entry.name in _INTERNAL_STATE_DIRS:
+                    for tx in sorted(entry.iterdir(), key=lambda p: p.name):
+                        if tx.is_symlink():
+                            continue
+                        if tx.is_dir():
+                            c, s, mtime, _ = _walk_dir_stats(tx)
+                            total_files += c
+                            total_bytes += s
+                            pending_gc_trash.append({
+                                'name': tx.name,
+                                'path': str(tx),
+                                'files': c,
+                                'logical_bytes': s,
+                                'mtime': datetime.fromtimestamp(mtime, tz=timezone.utc).isoformat() if mtime is not None else None,
+                            })
+                    continue
+                count, size, max_mtime, _ = _walk_dir_stats(entry)
+                total_files += count
+                total_bytes += size
+                other_names.append(entry.name)
+                age_days = max(0, int((now_ts - max_mtime) // 86400)) if max_mtime is not None else 0
+                other_details.append({
+                    'name': entry.name,
+                    'path': str(entry),
+                    'files': count,
+                    'logical_bytes': size,
+                    'mtime': datetime.fromtimestamp(max_mtime, tz=timezone.utc).isoformat() if max_mtime is not None else None,
+                    'age_days': age_days,
+                    'stale': age_days >= stale_days,
+                })
+            elif entry.is_file():
+                try:
+                    size = entry.lstat().st_size
+                except OSError:
+                    continue
+                total_files += 1
+                total_bytes += size
+                top_level_files.append({'name': entry.name, 'logical_bytes': size})
+
+    return {
+        'root': str(root),
+        'categories': rows,
+        'automatic_deletion': False,
+        'total_files': total_files,
+        'total_logical_bytes': total_bytes,
+        'other_directories': other_names,
+        'other_directory_details': other_details,
+        'top_level_files': top_level_files,
+        'pending_gc_trash': pending_gc_trash,
+    }
+
+
+def bounded_storage_probe(root, *, threshold_bytes=STORAGE_NOTICE_THRESHOLD_BYTES, deadline_seconds=1.5):
+    """Lightweight cooperative-deadline walk of state_root for gentle status reminders."""
+    root = Path(root)
+    if root.is_symlink() or not root.is_dir():
+        return {
+            'status': 'missing',
+            'root': str(root),
+            'total_files': 0,
+            'total_logical_bytes': 0,
+            'threshold_bytes': threshold_bytes,
+            'exceeds_threshold': False,
+            'top_categories': [],
+        }
+    deadline = time.monotonic() + max(0.0, float(deadline_seconds))
+    total_files = 0
+    total_bytes = 0
+    by_category = []
+    try:
+        entries = sorted(root.iterdir(), key=lambda p: p.name)
+    except OSError:
+        return {
+            'status': 'not_checked',
+            'reason': 'unreadable_state_root',
+            'root': str(root),
+            'threshold_bytes': threshold_bytes,
+            'exceeds_threshold': False,
+            'top_categories': [],
+        }
+    for entry in entries:
+        if time.monotonic() >= deadline:
+            return {
+                'status': 'not_checked',
+                'reason': 'deadline_exceeded',
+                'root': str(root),
+                'threshold_bytes': threshold_bytes,
+                'exceeds_threshold': False,
+                'top_categories': [],
+            }
+        if entry.is_symlink():
+            continue
+        if entry.is_dir():
+            count, size, _, timed_out = _walk_dir_stats(entry, deadline=deadline)
+            if timed_out:
+                return {
+                    'status': 'not_checked',
+                    'reason': 'deadline_exceeded',
+                    'root': str(root),
+                    'threshold_bytes': threshold_bytes,
+                    'exceeds_threshold': False,
+                    'top_categories': [],
+                }
+            total_files += count
+            total_bytes += size
+            if size > 0:
+                by_category.append({'category': entry.name, 'logical_bytes': size, 'files': count})
+        elif entry.is_file():
+            try:
+                size = entry.lstat().st_size
+            except OSError:
+                continue
+            total_files += 1
+            total_bytes += size
+    by_category.sort(key=lambda item: (-item['logical_bytes'], item['category']))
+    return {
+        'status': 'checked',
+        'root': str(root),
+        'total_files': total_files,
+        'total_logical_bytes': total_bytes,
+        'threshold_bytes': threshold_bytes,
+        'exceeds_threshold': total_bytes >= threshold_bytes,
+        'top_categories': by_category[:3],
+    }
 
 
 def app_instances(machine, runner=None):

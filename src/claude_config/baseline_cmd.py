@@ -12,6 +12,7 @@ from .core.report_viewer import terminal_color_enabled
 from .core.reporting import build_report, encode_json, public_value, save_report
 from .core.schema import COMMIT, SchemaError, state_directory, validate_catalogs
 from .core.source_transport import DEFAULT_GIT_TRANSPORT, GIT_TRANSPORTS
+from .core.storage_locks import revoke_preview_pin_leases
 from .core.terminal_ui import badge, heading, meta_line, next_steps, style
 from .fetch_baseline import fetch
 from .profile import ReportParser, UsageError, report_format
@@ -265,10 +266,22 @@ def sync_baseline_groups(
 
         mgr = ProfileManager(machine_file, chosen_agent)
         progress(f'同步基线 {alias} -> {_short(desired_commit)}')
-        plan, fetched, _, _ = _adopt_with_cache(
+        plan, fetched, _, primary_record = _adopt_with_cache(
             mgr, alias, desired_commit, desired_release, source_map, git_transport=git_transport,
         )
         raw_result = plan.apply(mgr.state_root)
+        adopted_pins = getattr(plan, '_adopted_pins', None) or {}
+        selected_source = plan.report.get('catalog_source', {}).get('selected', {})
+        revoke_preview_pin_leases(
+            mgr.state_root,
+            operation='fetch-baseline',
+            repos_commits=adopted_pins.get('repos_commits') or (
+                [(selected_source['repo'], selected_source['commit'])]
+                if selected_source.get('repo') and selected_source.get('commit')
+                else None
+            ),
+            release_records=adopted_pins.get('release_records') or [primary_record],
+        )
         applied_reports.append(raw_result)
         actions.append({
             'catalog': alias,

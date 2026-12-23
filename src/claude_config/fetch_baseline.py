@@ -27,6 +27,7 @@ from .core.source_transport import (
     prepare_git as _prepare_git,
     validate_git_transport,
 )
+from .core.storage_locks import DEFAULT_PREVIEW_LEASE_HOURS, StorageLease, storage_lock
 from .core.transaction import atomic_write
 
 _ACCESS_STATE: ContextVar[dict | None] = ContextVar('claude_config_release_access_state', default=None)
@@ -102,18 +103,24 @@ def fetch(manager, alias, release, source_map=None, *, report=None, git_transpor
     require(len(aliases) == 1 or source_map is None, 'Repository fetch expects stable catalog paths')
     report['scope'] = [['catalogs', name] for name in aliases]
     impacts = []
-    for name in [sibling for sibling in aliases if sibling != alias] + [alias]:
-        _fetch_one(manager, name, release, source_map, catalogs, commit, report, aliases,
-                   git_transport=git_transport, access_state=access_state)
-        impacts.extend(report['impacts'])
-    report['impacts'] = impacts
+    with StorageLease(manager.state_root, 'fetch-baseline') as lease:
+        for name in [sibling for sibling in aliases if sibling != alias] + [alias]:
+            _fetch_one(manager, name, release, source_map, catalogs, commit, report, aliases,
+                       git_transport=git_transport, access_state=access_state, lease=lease)
+            impacts.extend(report['impacts'])
+        report['impacts'] = impacts
+        # Issue a 24h staged-preview-pin grace lease even when reusing an older release record
+        # so GC cannot prune the freshly fetched baseline before adopt-baseline runs.
+        lease.convert_to_preview_pin(hours=DEFAULT_PREVIEW_LEASE_HOURS)
     return report
 
 
 def _fetch_one(manager, alias, release, source_map, catalogs, commit, report, aliases,
-               *, git_transport=DEFAULT_GIT_TRANSPORT, access_state=None):
+               *, git_transport=DEFAULT_GIT_TRANSPORT, access_state=None, lease=None):
     mapping = manager._read(Path(source_map).absolute(), parse_yaml)[0] if source_map else None
     target = catalog_target(catalogs['catalogs'][alias], alias, commit, mapping)
+    if lease is not None:
+        lease.add_commit(target['repo'], commit)
     state = {'release_access': 'gh'} if access_state is None else access_state
     progress(f'获取 Release 记录 ({release[:17]}...)')
     with _capture_access_state(state):
@@ -126,6 +133,8 @@ def _fetch_one(manager, alias, release, source_map, catalogs, commit, report, al
     results = report['results']
 
     def prepare(root, repo, pin):
+        if lease is not None:
+            lease.add_commit(repo, pin)
         changed = (
             prepare_git(root, repo, pin)
             if git_transport == DEFAULT_GIT_TRANSPORT
@@ -194,14 +203,17 @@ def _fetch_one(manager, alias, release, source_map, catalogs, commit, report, al
             progress(f'校验受影响 Profile 与依赖完整性 ({agent})')
             resolver.resolve(profile, selected=selected, source_only=True)
             impacts.append({'profile': path.relative_to(manager.root).as_posix(), 'resources': sorted(selected)})
-    directory = _private_path(manager.state_root / 'releases' / target['repo'].replace('/', '--') / release)
-    record_path = directory / (alias + '.baseline.json')
-    if record_path.exists():
-        require(not record_path.is_symlink() and record_path.read_bytes() == record_bytes,
-                'Existing prepared release record differs; preserve it and inspect the source')
-    else:
-        atomic_write(record_path, record_bytes)
-        results.append({'path': str(record_path), 'owner': 'release-record', 'action': 'fetch', 'status': 'applied'})
+    with storage_lock(manager.state_root, exclusive=False):
+        directory = _private_path(manager.state_root / 'releases' / target['repo'].replace('/', '--') / release)
+        record_path = directory / (alias + '.baseline.json')
+        if lease is not None:
+            lease.add_release_record(record_path)
+        if record_path.exists():
+            require(not record_path.is_symlink() and record_path.read_bytes() == record_bytes,
+                    'Existing prepared release record differs; preserve it and inspect the source')
+        else:
+            atomic_write(record_path, record_bytes)
+            results.append({'path': str(record_path), 'owner': 'release-record', 'action': 'fetch', 'status': 'applied'})
     adopt = ['claude-config', 'adopt-baseline', '--machine', str(manager.machine_path), '--agent', manager.agent,
              '--catalog', alias, '--commit', commit, '--checkout', str(checkout), '--release-record', str(record_path)]
     if source_map:

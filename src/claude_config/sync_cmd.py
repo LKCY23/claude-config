@@ -318,7 +318,7 @@ def run_sync(
     pulled_updates = False
     if pull:
         progress('阶段 0：拉取配置仓库更新')
-        data_pull = pull_repo(config_dir, dry_run=False, fetch=True)
+        data_pull = pull_repo(config_dir, dry_run=False, fetch=True, state_root=state_root)
         if not data_pull['ready']:
             err_report = {
                 **preview_report,

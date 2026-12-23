@@ -1,4 +1,6 @@
 """Shared source retrieval transports (Git HTTPS/SSH and public Release fallback)."""
+from contextlib import nullcontext
+import errno
 from pathlib import Path
 import os
 import tempfile
@@ -9,6 +11,8 @@ from .catalog import verify_git
 from .native import parse_json_document
 from .reporting import _private_path
 from .schema import SchemaError, require
+from .storage_locks import current_storage_lease, storage_lock, write_source_marker
+from .transaction import sync_directory
 
 GIT_TRANSPORTS = ('gh-https', 'ssh')
 DEFAULT_GIT_TRANSPORT = 'gh-https'
@@ -97,20 +101,38 @@ def _invoke_runner(runner, args, *, extra_env=None):
     return runner(args, extra_env=extra_env)
 
 
-def prepare_git(root, repo, commit, *, git_transport=DEFAULT_GIT_TRANSPORT, runner=None):
+def _infer_state_root(root, explicit_state_root=None, active_lease=None):
+    if explicit_state_root is not None:
+        return Path(explicit_state_root).expanduser().absolute()
+    if active_lease is not None:
+        return active_lease.state_root
+    if root.parent.parent.name == 'sources':
+        return root.parent.parent.parent
+    return None
+
+
+def prepare_git(root, repo, commit, *, git_transport=DEFAULT_GIT_TRANSPORT, runner=None, state_root=None, lease=None):
     """Keep existing checkouts intact; publish a new checkout only when complete."""
     validate_git_transport(git_transport)
     root = Path(root).absolute()
     require(not root.is_symlink(), 'Prepared source cannot be a symlink')
-    if root.exists() and any(root.iterdir()):
-        verify_git(root, repo, commit)
-        return False
+    active_lease = lease if lease is not None else current_storage_lease()
+    if active_lease is not None:
+        active_lease.add_commit(repo, commit)
+    if root.exists():
+        require(root.is_dir(), 'Source destination is not a directory')
+        if any(root.iterdir()):
+            verify_git(root, repo, commit)
+            return False
     if runner is None:
         from ..fetch_baseline import command as runner
 
+    effective_state_root = _infer_state_root(root, state_root, active_lease)
     _private_path(root.parent)
     remote_url = git_remote_url(repo, git_transport)
     with tempfile.TemporaryDirectory(prefix='.fetch-', dir=root.parent) as stage:
+        if active_lease is not None:
+            active_lease.add_staging_dir(stage)
         _invoke_runner(runner, ['git', '-c', 'core.hooksPath=/dev/null', 'init', '--quiet', stage])
         # Immutable prepared checkouts must match raw Git blob bytes verbatim, even when
         # upstream .gitattributes requests eol=crlf or smudge filters.
@@ -147,10 +169,41 @@ def prepare_git(root, repo, commit, *, git_transport=DEFAULT_GIT_TRANSPORT, runn
             raise
         _invoke_runner(runner, [*common, 'checkout', '--quiet', '--detach', 'FETCH_HEAD'])
         verify_git(Path(stage), repo, commit)
-        if root.exists():
-            require(root.is_dir() and not any(root.iterdir()), 'Source destination changed during retrieval')
-            root.rmdir()
-        Path(stage).rename(root)
+        write_source_marker(Path(stage), repo, commit, transport=git_transport)
+        lock_ctx = (
+            storage_lock(effective_state_root, exclusive=False)
+            if effective_state_root is not None
+            else nullcontext()
+        )
+        with lock_ctx:
+            require(not root.is_symlink(), 'Prepared source cannot be a symlink')
+            if root.exists():
+                require(root.is_dir(), 'Source destination changed during retrieval')
+                if any(root.iterdir()):
+                    verify_git(root, repo, commit)
+                    return False
+                try:
+                    root.rmdir()
+                except OSError as exc:
+                    if exc.errno in (errno.ENOTEMPTY, errno.EEXIST, errno.ENOENT):
+                        require(not root.is_symlink(), 'Prepared source cannot be a symlink')
+                        if root.is_dir() and any(root.iterdir()):
+                            verify_git(root, repo, commit)
+                            return False
+                        if exc.errno != errno.ENOENT:
+                            raise
+                    else:
+                        raise
+            try:
+                Path(stage).rename(root)
+            except OSError as exc:
+                if exc.errno in (errno.ENOTEMPTY, errno.EEXIST):
+                    require(not root.is_symlink(), 'Prepared source cannot be a symlink')
+                    if root.is_dir() and any(root.iterdir()):
+                        verify_git(root, repo, commit)
+                        return False
+                raise
+            sync_directory(root.parent)
     return True
 
 

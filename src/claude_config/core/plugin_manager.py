@@ -17,6 +17,7 @@ from .plugin_locks import (apply_pin, empty_locks, locator, merge_locks, read_lo
 from .registrations import claude_user_config
 from .schema import COMMIT, REF, SchemaError, require, validate_catalogs, validate_profile, within
 from .source_transport import DEFAULT_GIT_TRANSPORT, validate_git_transport
+from .storage_locks import current_storage_lease
 from .transaction import FileChange, FilePlan, UnfinishedRun, directory_fingerprint, file_fingerprint
 from .journal import unfinished
 
@@ -68,13 +69,15 @@ def decision(path, before, after, reason):
 
 
 class PluginManager:
-    def __init__(self, manager, *, fetcher=None, resolve_release=None, git_transport=DEFAULT_GIT_TRANSPORT):
+    def __init__(self, manager, *, fetcher=None, resolve_release=None, git_transport=DEFAULT_GIT_TRANSPORT, lease=None):
         require(manager.agent in ('claude-code', 'antigravity'), 'Plugin commands currently support Claude Code and Antigravity only')
         self.manager = manager
         self.fetcher = fetcher
         self.resolve_release = resolve_release or release_commit
         self.git_transport = validate_git_transport(git_transport)
+        self.lease = lease
         self.prepared = []
+        self.referenced_sources = []
 
     def context(self):
         m = self.manager
@@ -111,9 +114,15 @@ class PluginManager:
         declared = catalogs['catalogs'][alias]
         from .schema import resolve_catalog_root
         bound = resolve_catalog_root(m.machine, alias, declared, state_root=m.state_root)
+        expected = m.state_root / 'sources' / declared['repo'].replace('/', '--') / declared['commit']
+        is_private_cache = bound.absolute().resolve() == expected.resolve()
+        if is_private_cache:
+            active_lease = self.lease if self.lease is not None else current_storage_lease()
+            if active_lease is not None:
+                active_lease.add_commit(declared['repo'], declared['commit'])
+            self.referenced_sources.append((declared['repo'], declared['commit']))
         if not bound.exists():
-            expected = m.state_root / 'sources' / declared['repo'].replace('/', '--') / declared['commit']
-            require(bound.absolute().resolve() == expected.resolve(),
+            require(is_private_cache,
                     'Missing custom catalog checkout must be prepared explicitly; automatic fetching only writes private source cache')
             self.prepare_source({**declared})
         return self.resolver._catalog(alias)
@@ -209,6 +218,10 @@ class PluginManager:
 
     def prepare_source(self, source):
         from ..fetch_baseline import prepare_git
+        active_lease = self.lease if self.lease is not None else current_storage_lease()
+        if active_lease is not None:
+            active_lease.add_commit(source['repo'], source['commit'])
+        self.referenced_sources.append((source['repo'], source['commit']))
         root = self.manager.state_root / 'sources' / source['repo'].replace('/', '--') / source['commit']
         if self.fetcher is not None:
             created = self.fetcher(root, source['repo'], source['commit'])

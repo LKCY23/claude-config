@@ -11,7 +11,13 @@ from .catalog import verify_git
 from .native import parse_json_document
 from .reporting import _private_path
 from .schema import SchemaError, require
-from .storage_locks import current_storage_lease, storage_lock, write_source_marker
+from .storage_locks import (
+    STAGING_MARKER_NAME,
+    current_storage_lease,
+    storage_lock,
+    write_source_marker,
+    write_staging_marker,
+)
 from .transaction import sync_directory
 
 GIT_TRANSPORTS = ('gh-https', 'ssh')
@@ -133,6 +139,12 @@ def prepare_git(root, repo, commit, *, git_transport=DEFAULT_GIT_TRANSPORT, runn
     with tempfile.TemporaryDirectory(prefix='.fetch-', dir=root.parent) as stage:
         if active_lease is not None:
             active_lease.add_staging_dir(stage)
+        staging_marker = write_staging_marker(
+            stage,
+            repo,
+            commit,
+            lease_id=active_lease.lease_id if active_lease is not None else None,
+        )
         _invoke_runner(runner, ['git', '-c', 'core.hooksPath=/dev/null', 'init', '--quiet', stage])
         # Immutable prepared checkouts must match raw Git blob bytes verbatim, even when
         # upstream .gitattributes requests eol=crlf or smudge filters.
@@ -168,6 +180,8 @@ def prepare_git(root, repo, commit, *, git_transport=DEFAULT_GIT_TRANSPORT, runn
                 raise SchemaError(message) from exc
             raise
         _invoke_runner(runner, [*common, 'checkout', '--quiet', '--detach', 'FETCH_HEAD'])
+        if staging_marker.exists() and not staging_marker.is_symlink():
+            staging_marker.unlink()
         verify_git(Path(stage), repo, commit)
         write_source_marker(Path(stage), repo, commit, transport=git_transport)
         lock_ctx = (

@@ -29,6 +29,7 @@ from .transaction import atomic_write, private_dir, sync_directory
 
 DEFAULT_PREVIEW_LEASE_HOURS = 24
 SOURCE_MARKER_REL = '.git/claude-config-source.json'
+STAGING_MARKER_NAME = '.claude-config-staging.json'
 
 _LEASE_ID_RE = re.compile(r'^[0-9a-f]{32}$')
 _COMMIT_RE = re.compile(r'^[0-9a-f]{40}$')
@@ -44,6 +45,7 @@ _LEASE_REQUIRED_KEYS = (
     'created_at', 'owner', 'repos_commits',
 )
 _MARKER_KEYS = ('schema_version', 'kind', 'repo', 'commit', 'transport', 'created_at')
+_STAGING_MARKER_KEYS = ('schema_version', 'kind', 'repo', 'commit', 'owner', 'lease_id', 'created_at')
 
 _ACTIVE_LEASE: ContextVar['StorageLease | None'] = ContextVar('claude_config_active_storage_lease', default=None)
 
@@ -145,7 +147,7 @@ def validate_lease(value, expected_lease_id):
     if type(sv) is not int or sv != 1:
         raise ValueError(f'Unsupported storage lease schema_version: {sv!r}')
     kind = value.get('kind')
-    if kind not in _VALID_LEASE_KINDS:
+    if not isinstance(kind, str) or kind not in _VALID_LEASE_KINDS:
         raise ValueError(f'Unsupported storage lease kind: {kind!r}')
     lease_id = value.get('lease_id')
     if not isinstance(lease_id, str) or not _LEASE_ID_RE.fullmatch(lease_id) or lease_id != expected_lease_id:
@@ -376,7 +378,7 @@ def revoke_preview_pin_leases(
                 continue
             try:
                 doc = validate_lease(json.loads(entry.read_bytes()), lid)
-            except (OSError, ValueError):
+            except (OSError, ValueError, TypeError):
                 # Never auto-delete corrupt leases; let GC fail-closed and alert the user.
                 continue
             if doc['kind'] != 'staged-preview-pin':
@@ -507,7 +509,7 @@ def inspect_leases(state_root, *, now=None):
         try:
             raw = entry.read_bytes()
             doc = validate_lease(json.loads(raw), entry.stem)
-        except (OSError, ValueError) as exc:
+        except (OSError, ValueError, TypeError) as exc:
             result['blockers'].append({
                 'code': 'corrupt_storage_lease',
                 'path': ['gc', 'locks', 'leases', entry.name],
@@ -628,5 +630,68 @@ def read_source_marker(checkout_dir):
     created_at = doc.get('created_at')
     if not isinstance(created_at, str) or not created_at:
         raise ValueError('Invalid source provenance marker created_at')
+    _parse_iso_utc(created_at)
+    return doc
+
+
+def write_staging_marker(stage_dir, repo, commit, *, lease_id=None, owner=None):
+    """Write tool provenance marker inside a `.fetch-*` staging directory."""
+    stage_dir = Path(stage_dir)
+    if stage_dir.is_symlink() or not stage_dir.is_dir():
+        raise ValueError(f'Staging directory cannot be a symlink or non-directory: {stage_dir}')
+    entry = _normalize_commit_entry(repo, commit)
+    if lease_id is not None and (not isinstance(lease_id, str) or not _LEASE_ID_RE.fullmatch(lease_id)):
+        raise ValueError(f'Invalid staging marker lease_id: {lease_id!r}')
+    owner_doc = current_owner() if owner is None else owner
+    validate_owner(owner_doc)
+    marker_path = stage_dir / STAGING_MARKER_NAME
+    if marker_path.is_symlink():
+        raise ValueError(f'Staging marker cannot be a symlink: {marker_path}')
+    doc = {
+        'schema_version': 1,
+        'kind': 'claude-config-fetch-staging',
+        'repo': entry['repo'],
+        'commit': entry['commit'],
+        'owner': owner_doc,
+        'lease_id': lease_id,
+        'created_at': datetime.now(timezone.utc).isoformat(),
+    }
+    atomic_write(marker_path, _encode_json(doc), 0o600)
+    return marker_path
+
+
+def read_staging_marker(stage_dir):
+    """Read and strictly validate `<stage_dir>/.claude-config-staging.json`, returning None if absent."""
+    stage_dir = Path(stage_dir)
+    if stage_dir.is_symlink() or not stage_dir.is_dir():
+        raise ValueError(f'Staging directory cannot be a symlink or non-directory: {stage_dir}')
+    marker_path = stage_dir / STAGING_MARKER_NAME
+    if marker_path.is_symlink():
+        raise ValueError('Staging provenance marker cannot be a symlink')
+    if not marker_path.exists():
+        return None
+    if not marker_path.is_file():
+        raise ValueError('Staging provenance marker must be a regular file')
+    doc = json.loads(marker_path.read_bytes())
+    if not isinstance(doc, dict):
+        raise ValueError('Staging provenance marker must be a JSON object')
+    closed(
+        doc,
+        _STAGING_MARKER_KEYS,
+        ('schema_version', 'kind', 'repo', 'commit', 'owner', 'created_at'),
+        'staging provenance marker',
+    )
+    if type(doc.get('schema_version')) is not int or doc['schema_version'] != 1:
+        raise ValueError('Unsupported staging provenance marker version')
+    if doc.get('kind') != 'claude-config-fetch-staging':
+        raise ValueError('Invalid staging provenance marker kind')
+    _normalize_commit_entry(doc['repo'], doc['commit'])
+    validate_owner(doc.get('owner'))
+    lease_id = doc.get('lease_id')
+    if lease_id is not None and (not isinstance(lease_id, str) or not _LEASE_ID_RE.fullmatch(lease_id)):
+        raise ValueError('Invalid staging provenance marker lease_id')
+    created_at = doc.get('created_at')
+    if not isinstance(created_at, str) or not created_at:
+        raise ValueError('Invalid staging provenance marker created_at')
     _parse_iso_utc(created_at)
     return doc

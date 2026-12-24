@@ -194,6 +194,22 @@ class StorageLocksPhase1DTests(unittest.TestCase):
             self.assertTrue(any(b['code'] == 'corrupt_storage_lease' for b in insp2['blockers']))
             bool_sv.unlink()
 
+            # 9fc9dc3 Review Regression 5 (leases): unhashable kind=[] must produce structured blocker and never raise TypeError
+            list_kind = leases_dir / ('4' * 32 + '.json')
+            list_kind.write_text(json.dumps({
+                'schema_version': 1,
+                'kind': [],
+                'lease_id': '4' * 32,
+                'operation': 'fetch-baseline',
+                'created_at': datetime.now(timezone.utc).isoformat(),
+                'owner': _exited_owner(),
+                'repos_commits': [],
+            }), encoding='utf-8')
+            insp_kind = inspect_leases(state)
+            self.assertTrue(any(b['code'] == 'corrupt_storage_lease' for b in insp_kind['blockers']))
+            self.assertEqual(revoke_preview_pin_leases(state, repos_commits=[('a/b', 'c' * 40)]), 0)
+            list_kind.unlink()
+
             target = Path(tmp) / 'external.json'
             target.write_text('{}', encoding='utf-8')
             sym_lease = leases_dir / ('3' * 32 + '.json')

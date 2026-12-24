@@ -27,8 +27,14 @@ from claude_config.core.storage_locks import (
     StorageLease,
     issue_preview_pin_lease,
     write_source_marker,
+    write_staging_marker,
 )
 from claude_config.core.transaction import PlanStale, atomic_write
+
+
+def _exited_owner():
+    owner = current_owner()
+    return {'pid': 999999, 'start': 'Mon Jan  1 00:00:00 1990', 'host': owner['host']}
 
 
 def _git_env():
@@ -294,9 +300,10 @@ class Phase1DSourcesGCTests(unittest.TestCase):
             rel2, _ = _write_release_record(state, 'owner/cat', c2, 'demo', cat_bytes, age_days=2)
             rel1, rec1 = _write_release_record(state, 'owner/cat', c1, 'demo', cat_bytes, age_days=40)
 
-            # Also create an orphaned .fetch-abc staging directory
+            # Also create an orphaned .fetch-abc staging directory created by prepare_git with exited owner
             staging = state / 'sources' / 'owner--cat' / '.fetch-old123'
             staging.mkdir(parents=True)
+            write_staging_marker(staging, 'owner/cat', c1, owner=_exited_owner())
             (staging / 'tmp.txt').write_text('leftover', encoding='utf-8')
 
             # 1) While a 24h preview lease protects (owner/cat, c1) + rec1 -> v1 and rel1 are PROTECTED!
@@ -549,6 +556,222 @@ class Phase1DSourcesGCTests(unittest.TestCase):
             del_paths = {a['relative_path'] for a in plan['gc']['actions']}
             self.assertEqual(del_paths, {f'sources/owner--orphan-x/{orphan_c}'})
             self.assertNotIn(f'sources/owner--hist-ext/{ext_skill_c}', del_paths)
+
+    def test_post_preview_git_hook_or_unknown_git_file_changes_plan_and_blocks_deletion(self):
+        """9fc9dc3 Review Blocker 1: adding .git/hooks/pre-commit or unknown .git file invalidates plan and blocks deletion."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            config_dir = root / 'config'
+            state = config_dir / '.state'
+            config_dir.mkdir()
+            (config_dir / 'catalogs.yaml').write_text(yaml.safe_dump({'schema_version': 1, 'catalogs': {}}), encoding='utf-8')
+
+            co, commit = _make_clean_checkout(state, 'owner/example', {'a.txt': 'hello\n'})
+            kw = dict(config_dir=config_dir, only=['sources'], include_unreferenced_sources=True)
+            p1 = build_gc_plan(state, **kw)
+            self.assertTrue(p1['ready'])
+            self.assertEqual(p1['gc']['counts']['delete_sources'], 1)
+
+            hook = co / '.git' / 'hooks' / 'pre-commit'
+            hook.parent.mkdir(exist_ok=True)
+            hook.write_text('#!/bin/sh\necho local hook\n', encoding='utf-8')
+            hook.chmod(0o700)
+
+            with self.assertRaises(ValueError):
+                verify_disposable_checkout(co, 'owner--example', commit)
+
+            p2 = build_gc_plan(state, **kw)
+            self.assertNotEqual(p2['plan_id'], p1['plan_id'])
+            self.assertEqual(p2['gc']['counts']['delete_sources'], 0)
+            self.assertTrue(any(w['code'] == 'dirty_or_invalid_source_checkout' for w in p2['gc']['warnings']))
+
+            with self.assertRaises(PlanStale):
+                execute_gc_plan(state, expect_plan_id=p1['plan_id'], **kw)
+            self.assertTrue(hook.is_file())
+
+            # Remove hook and add an unknown top-level .git file -> also rejected!
+            hook.unlink()
+            extra_git_file = co / '.git' / 'local-notes.txt'
+            extra_git_file.write_text('keep me\n', encoding='utf-8')
+            with self.assertRaises(ValueError):
+                verify_disposable_checkout(co, 'owner--example', commit)
+
+    def test_unknown_unproven_or_live_fetch_staging_directories_are_never_deleted(self):
+        """9fc9dc3 Review Blocker 2: unproven .fetch-* dirs (no valid staging marker or live owner) are preserved with warning."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            config_dir = root / 'config'
+            state = config_dir / '.state'
+            config_dir.mkdir()
+            (config_dir / 'catalogs.yaml').write_text(yaml.safe_dump({'schema_version': 1, 'catalogs': {}}), encoding='utf-8')
+
+            # 1) User-created unproven directory matching .fetch-* prefix
+            notes_dir = state / 'sources' / 'misc' / '.fetch-notes'
+            notes_dir.mkdir(parents=True)
+            (notes_dir / 'handwritten.txt').write_text('personal', encoding='utf-8')
+
+            # 2) Valid staging marker but owner is CURRENT live process -> must NOT delete
+            live_dir = state / 'sources' / 'owner--repo' / '.fetch-live'
+            live_dir.mkdir(parents=True)
+            write_staging_marker(live_dir, 'owner/repo', 'a' * 40, owner=current_owner())
+            (live_dir / 'partial.txt').write_text('in-flight', encoding='utf-8')
+
+            # 3) Staging marker whose repo does not match parent slug -> must NOT delete
+            mismatch_dir = state / 'sources' / 'owner--repo' / '.fetch-mismatch'
+            mismatch_dir.mkdir(parents=True)
+            write_staging_marker(mismatch_dir, 'other/repo', 'b' * 40, owner=_exited_owner())
+
+            kw = dict(config_dir=config_dir, only=['sources'], include_unreferenced_sources=True)
+            plan = build_gc_plan(state, **kw)
+            self.assertTrue(plan['ready'], plan['blockers'])
+            self.assertEqual(plan['gc']['actions'], [])
+            warn_codes = {w['code'] for w in plan['gc']['warnings']}
+            self.assertIn('unknown_staging_directory', warn_codes)
+            execute_gc_plan(state, expect_plan_id=plan['plan_id'], **kw)
+            self.assertTrue((notes_dir / 'handwritten.txt').is_file())
+            self.assertTrue((live_dir / 'partial.txt').is_file())
+            self.assertTrue(mismatch_dir.is_dir())
+
+    def test_managed_resource_catalog_commit_protects_old_catalog_and_external_sources_live_and_before(self):
+        """9fc9dc3 Review Blocker 3: active managed/*.json (and retained .before backups) pin historical catalog_commit + externals."""
+        import test_profile_manager as manager_fixtures
+        from test_gc_runs_phase1c import _make_run
+
+        # Case 1: Live managed/*.json references catalog A after config repo switches directly to B (no adopt .before)
+        fixture = manager_fixtures.ManagerTests()
+        fixture.setUp()
+        try:
+            fixture.native(value={'model': 'old'})
+            s = fixture.state
+            config = fixture.data
+            ext_a, ext_commit = _make_clean_checkout(
+                s, 'owner/ext-a', {'pkg/SKILL.md': '---\nname: skill-1\ndescription: Skill A\n---\n# Skill A\n'},
+            )
+            cat_a, ca_commit = _make_clean_checkout(
+                s, 'owner/catalog', {'catalog.json': _catalog_json('demo', external_sources=[('owner/ext-a', ext_commit)])},
+            )
+            cat_b, cb_commit = _make_clean_checkout(
+                s, 'owner/catalog', {'catalog.json': _catalog_json('demo')},
+            )
+            orphan, orphan_commit = _make_clean_checkout(s, 'owner/orphan-z', {'z.txt': 'orphan\n'})
+
+            md = yaml.safe_load(fixture.machine_path.read_text(encoding='utf-8'))
+
+            def switch_catalog(co, commit):
+                (config / 'catalogs.yaml').write_text(yaml.safe_dump({
+                    'schema_version': 1,
+                    'catalogs': {'demo': {'repo': 'owner/catalog', 'commit': commit, 'path': '.'}},
+                }), encoding='utf-8')
+                md['catalog_roots'] = {'demo': str(co)}
+                fixture.machine_path.write_text(yaml.safe_dump(md), encoding='utf-8')
+
+            switch_catalog(cat_a, ca_commit)
+            prof = config / md['agents']['claude-code']['profile']
+            pd = yaml.safe_load(prof.read_text(encoding='utf-8'))
+            pd.setdefault('resources', {}).setdefault('skills', {})['skill-1@demo'] = {}
+            prof.write_text(yaml.safe_dump(pd), encoding='utf-8')
+
+            with patch('claude_config.core.journal.current_owner', return_value=_exited_owner()):
+                fixture.manager().plan().apply(s)
+
+            # Switch directly to catalog B without adopt-baseline .before backup!
+            switch_catalog(cat_b, cb_commit)
+
+            kw = dict(only=['sources'], include_unreferenced_sources=True, config_dir=config, machine_path=fixture.machine_path)
+            plan = build_gc_plan(s, **kw)
+            self.assertTrue(plan['ready'], plan['blockers'])
+            del_paths = {a['relative_path'] for a in plan['gc']['actions']}
+            self.assertEqual(del_paths, {f'sources/owner--orphan-z/{orphan_commit}'})
+            execute_gc_plan(s, expect_plan_id=plan['plan_id'], **kw)
+            self.assertTrue(cat_a.is_dir())
+            self.assertTrue(ext_a.is_dir())
+            self.assertTrue(cat_b.is_dir())
+            self.assertFalse(orphan.exists())
+
+            # Case 2: Live managed/*.json now updated to B, while a retained run's .before backup still references catalog A!
+            managed_path = next((s / 'managed').glob('*.json'))
+            old_managed_bytes = managed_path.read_bytes()
+            new_managed_doc = json.loads(old_managed_bytes)
+            new_managed_doc['resources']['skill-1@demo']['catalog_commit'] = cb_commit
+            managed_path.write_text(json.dumps(new_managed_doc, indent=2) + '\n', encoding='utf-8')
+
+            # Replace runs with a single retained run whose .before backup is the old managed/*.json referencing catalog A
+            shutil.rmtree(s / 'runs')
+            _make_run(
+                s,
+                'bc' * 16,
+                status='applied',
+                operations=[{
+                    'path': str(managed_path),
+                    'owner': 'profile-managed-state',
+                    'status': 'applied',
+                    'before': {'exists': True, 'sha256': hashlib.sha256(old_managed_bytes).hexdigest(), 'mode': 0o600},
+                }],
+                backups={'0.before': old_managed_bytes},
+            )
+            orphan2, orphan2_commit = _make_clean_checkout(s, 'owner/orphan-z2', {'z.txt': 'orphan2\n'})
+            plan_before = build_gc_plan(s, **kw)
+            self.assertTrue(plan_before['ready'], plan_before['blockers'])
+            del_paths_before = {a['relative_path'] for a in plan_before['gc']['actions']}
+            self.assertEqual(del_paths_before, {f'sources/owner--orphan-z2/{orphan2_commit}'})
+            execute_gc_plan(s, expect_plan_id=plan_before['plan_id'], **kw)
+            self.assertTrue(cat_a.is_dir())
+            self.assertTrue(ext_a.is_dir())
+            self.assertTrue(cat_b.is_dir())
+            self.assertFalse(orphan2.exists())
+
+            # Case 3: Unmapped alias in managed/*.json -> Fail-Closed blocks sources GC and protects checkout!
+            unmapped_doc = json.loads(managed_path.read_bytes())
+            unmapped_doc['resources']['skill-1@removed-alias'] = {
+                'alias': 'removed-alias',
+                'catalog_commit': ca_commit,
+                'active': True,
+            }
+            managed_path.write_text(json.dumps(unmapped_doc, indent=2) + '\n', encoding='utf-8')
+            plan_unmapped = build_gc_plan(s, **kw)
+            self.assertFalse(plan_unmapped['ready'])
+            self.assertEqual(plan_unmapped['gc']['counts']['delete_sources'], 0)
+            self.assertTrue(any(b['code'] == 'unresolved_managed_catalog_commit' for b in plan_unmapped['blockers']))
+        finally:
+            fixture.tearDown()
+
+    def test_mid_execution_unreviewed_file_injected_into_staged_source_triggers_plan_stale(self):
+        """9fc9dc3 Review Blocker 4 (race_sources): file injected into staged source dir before rmtree aborts with PlanStale."""
+        from claude_config.core import gc_trash as gt
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            config_dir = root / 'config'
+            state = config_dir / '.state'
+            config_dir.mkdir()
+            (config_dir / 'catalogs.yaml').write_text(yaml.safe_dump({'schema_version': 1, 'catalogs': {}}), encoding='utf-8')
+            _make_clean_checkout(state, 'owner/abc', {'a.txt': 'a\n'})
+
+            kw = dict(only=['sources'], include_unreferenced_sources=True, config_dir=config_dir)
+            plan = build_gc_plan(state, **kw)
+            self.assertTrue(plan['ready'])
+
+            real_write = gt.atomic_write
+            injected = []
+
+            def mutate(where, content, *a, **kw_inner):
+                real_write(where, content, *a, **kw_inner)
+                if Path(where).name == 'manifest.json' and not injected:
+                    manifest = json.loads(content)
+                    row = manifest['entries'][0]
+                    if row['state'] == 'staged':
+                        extra = Path(where).parent / row['trash_name'] / 'added-after-preview'
+                        extra.write_text('unreviewed', encoding='utf-8')
+                        injected.append((extra, Path(where)))
+
+            with patch.object(gt, 'atomic_write', mutate):
+                with self.assertRaises(PlanStale):
+                    execute_gc_plan(state, expect_plan_id=plan['plan_id'], **kw)
+
+            self.assertEqual(len(injected), 1)
+            extra_file, manifest_path = injected[0]
+            self.assertTrue(extra_file.is_file())
+            self.assertTrue(manifest_path.is_file())
 
 
 if __name__ == '__main__':

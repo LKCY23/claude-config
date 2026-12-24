@@ -2031,12 +2031,12 @@ def execute_gc_plan(
                 results.append(res_row)
                 _rows[entry['trash_name']] = res_row
 
-            def on_resumed_partial(entry, removed_bytes, _rem_bytes, _still_exists, _rows=resumed_rows):
+            def on_resumed_partial(entry, removed_bytes, rem_bytes, _still_exists, _rows=resumed_rows):
                 if removed_bytes > 0:
                     plan['gc']['reclaimed_bytes'] += removed_bytes
                 res_row = _rows.get(entry['trash_name'])
                 if res_row is not None:
-                    res_row['durability'] = 'partial_delete'
+                    res_row['durability'] = 'partial_delete_unknown' if rem_bytes is None else 'partial_delete'
 
             def on_resumed_entry(entry, purged_bytes, _rows=resumed_rows):
                 plan['gc']['reclaimed_bytes'] += purged_bytes
@@ -2146,12 +2146,12 @@ def execute_gc_plan(
                 plan['gc']['executed']['deleted'] += 1
                 plan['gc']['executed']['deleted_runs'] += 1
 
-            def on_run_purge_partial(entry, removed_bytes, _rem_bytes, _still_exists):
+            def on_run_purge_partial(entry, removed_bytes, rem_bytes, _still_exists):
                 if removed_bytes > 0:
                     plan['gc']['reclaimed_bytes'] += removed_bytes
                 res_row = row_by_trash_name.get(entry['trash_name'])
                 if res_row is not None:
-                    res_row['durability'] = 'partial_delete'
+                    res_row['durability'] = 'partial_delete_unknown' if rem_bytes is None else 'partial_delete'
 
             def on_run_purge_synced(entry):
                 res_row = row_by_trash_name.get(entry['trash_name'])
@@ -2264,12 +2264,12 @@ def execute_gc_plan(
                 else:
                     plan['gc']['executed']['deleted_releases'] += 1
 
-            def on_src_purge_partial(entry, removed_bytes, _rem_bytes, _still_exists):
+            def on_src_purge_partial(entry, removed_bytes, rem_bytes, _still_exists):
                 if removed_bytes > 0:
                     plan['gc']['reclaimed_bytes'] += removed_bytes
                 res_row = src_rows.get(entry['trash_name'])
                 if res_row is not None:
-                    res_row['durability'] = 'partial_delete'
+                    res_row['durability'] = 'partial_delete_unknown' if rem_bytes is None else 'partial_delete'
 
             def on_src_purge_synced(entry):
                 res_row = src_rows.get(entry['trash_name'])

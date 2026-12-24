@@ -22,11 +22,12 @@ from claude_config.core.gc_trash import (
     TrashTransaction,
     directory_content_sha256,
     inspect_trash_transactions,
+    validate_manifest,
 )
 from claude_config.core.journal import JournalWriter, current_owner, owner_status
 from claude_config.core.recovery import rollback_plan
 from claude_config.core.reporting import build_report, render_text, save_report
-from claude_config.core.transaction import atomic_write, file_fingerprint, sync_directory
+from claude_config.core.transaction import PlanStale, atomic_write, file_fingerprint, sync_directory
 
 import test_profile_manager as manager_fixtures
 
@@ -1531,7 +1532,7 @@ class Phase1CTrashCrashRecoveryTests(unittest.TestCase):
             trash_path = tx.stage_entry(0)
             shutil.rmtree(trash_path)
             trash_path.symlink_to(Path(tmp) / 'nonexistent-target')
-            with self.assertRaises(ValueError):
+            with self.assertRaises(PlanStale):
                 tx.purge_staged()
             self.assertTrue(tx.manifest_path.is_file())
 
@@ -1603,6 +1604,133 @@ class Phase1CTrashCrashRecoveryTests(unittest.TestCase):
             plan = build_gc_plan(state, keep_runs=0, only=['runs'])
             self.assertFalse(plan['ready'])
             self.assertEqual(plan['gc']['counts']['delete_runs'], 0)
+
+    def test_mid_execution_file_injected_into_staged_run_or_trash_aborts_with_plan_stale(self):
+        """9fc9dc3 Review Blocker 4 (race_runs & race_trash): file added before rmtree aborts with PlanStale and preserves manifest."""
+        from claude_config.core import gc_trash as gt
+
+        # 1) race_runs: inject unreviewed file right after stage_entry() sets state='staged'
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / '.state'
+            _make_run(state, '11' * 16, backups={'0.before': b'was file'})
+            _make_run(state, '22' * 16)
+            kw = dict(only=['runs'], keep_runs=0)
+            plan = build_gc_plan(state, **kw)
+            self.assertTrue(plan['ready'])
+
+            real_write = gt.atomic_write
+            injected = []
+
+            def mutate_runs(where, content, *a, **kw_inner):
+                real_write(where, content, *a, **kw_inner)
+                if Path(where).name == 'manifest.json' and not injected:
+                    manifest = json.loads(content)
+                    row = manifest['entries'][0]
+                    if row['state'] == 'staged':
+                        extra = Path(where).parent / row['trash_name'] / 'added-after-preview'
+                        extra.write_text('unreviewed', encoding='utf-8')
+                        injected.append((extra, Path(where)))
+
+            with patch.object(gt, 'atomic_write', mutate_runs):
+                with self.assertRaises(PlanStale):
+                    execute_gc_plan(state, expect_plan_id=plan['plan_id'], **kw)
+            self.assertEqual(len(injected), 1)
+            self.assertTrue(injected[0][0].is_file())
+            self.assertTrue(injected[0][1].is_file())
+
+        # 2) race_trash (both intact 'staged' AND partial 'deleting' entries)
+        for entry_state in ('staged', 'deleting'):
+            with tempfile.TemporaryDirectory() as tmp:
+                state = Path(tmp) / '.state'
+                tx, _, trash_dir = self._setup_staged_tx(state, 'a' * 32, entry_state=entry_state)
+                if entry_state == 'deleting':
+                    # Simulate partial deletion by removing one file before preview
+                    (trash_dir / '0.before').unlink()
+                kw = dict(only=['trash'], keep_runs=0)
+                plan = build_gc_plan(state, **kw)
+                self.assertTrue(plan['ready'], plan['blockers'])
+
+                real_write = gt.atomic_write
+                injected = []
+
+                def mutate_trash(where, content, *a, **kw_inner):
+                    real_write(where, content, *a, **kw_inner)
+                    if Path(where).name == 'manifest.json' and not injected:
+                        manifest = json.loads(content)
+                        row = manifest['entries'][0]
+                        if manifest['status'] == 'purging':
+                            extra = Path(where).parent / row['trash_name'] / 'added-after-preview'
+                            extra.write_text('unreviewed', encoding='utf-8')
+                            injected.append((extra, Path(where)))
+
+                with patch.object(gt, 'atomic_write', mutate_trash):
+                    with self.assertRaises(PlanStale):
+                        execute_gc_plan(state, expect_plan_id=plan['plan_id'], **kw)
+                self.assertEqual(len(injected), 1)
+                self.assertTrue(injected[0][0].is_file())
+                self.assertTrue(injected[0][1].is_file())
+
+    def test_ten_thousand_entry_trash_manifest_round_trips_cleanly(self):
+        """9fc9dc3 Review Regression 6 (scale): 5-digit trash_name index (10000-...) passes validate_manifest."""
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / '.state'
+            tx = TrashTransaction(
+                state,
+                'a' * 64,
+                [
+                    {
+                        'category': 'runs',
+                        'path': str(state / 'runs' / f'{k:032x}'),
+                        'relative_path': f'runs/{k:032x}',
+                        'logical_bytes': 0,
+                        'fingerprint': 'a' * 64,
+                    }
+                    for k in range(1, 10001)
+                ],
+            )
+            tx.begin()
+            tx.manifest['owner'] = _exited_owner()
+            tx._save_manifest()
+            self.assertTrue(tx.manifest['entries'][-1]['trash_name'].startswith('10000-'))
+            validate_manifest(tx.manifest, tx.tx_id, state)
+            info = inspect_trash_transactions(state)
+            self.assertFalse(any(w['code'] == 'invalid_gc_trash_manifest' for w in info['warnings']), info['warnings'])
+
+    def test_permission_denied_unreadable_remaining_tree_reports_zero_reclaimed_and_unknown_durability(self):
+        """9fc9dc3 Review Regression 7 (denied): unreadable remaining tree must not fabricate reclaimed_bytes."""
+        from claude_config.core import gc_trash as gt
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / '.state'
+            _, _, trash_path = self._setup_staged_tx(state, 'a' * 32, entry_state='staged')
+            size_before = directory_content_sha256(trash_path)[2]
+            self.assertGreater(size_before, 0)
+
+            out_prev = io.StringIO()
+            with redirect_stdout(out_prev):
+                rc_prev = cli_entry.main(['gc', '--state-dir', str(state), '--only', 'trash', '--format', 'json'])
+            self.assertEqual(rc_prev, 0, out_prev.getvalue())
+            plan_id = json.loads(out_prev.getvalue())['plan_id']
+
+            def fail_and_lock(p, *a, **kw):
+                Path(p).chmod(0)
+                raise PermissionError('permission denied')
+
+            out_exec = io.StringIO()
+            try:
+                with patch.object(gt.shutil, 'rmtree', side_effect=fail_and_lock), redirect_stdout(out_exec):
+                    rc_exec = cli_entry.main([
+                        'gc', '--state-dir', str(state), '--only', 'trash',
+                        '--write', '--expect-plan-id', plan_id, '--format', 'json',
+                    ])
+            finally:
+                trash_path.chmod(0o700)
+
+            self.assertEqual(rc_exec, 2, out_exec.getvalue())
+            rep = json.loads(out_exec.getvalue())
+            self.assertEqual(rep['gc']['reclaimed_bytes'], 0)
+            self.assertEqual(rep['results'][0]['durability'], 'partial_delete_unknown')
+            self.assertEqual(directory_content_sha256(trash_path)[2], size_before)
 
 
 if __name__ == '__main__':

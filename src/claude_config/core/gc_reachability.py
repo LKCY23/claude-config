@@ -14,6 +14,7 @@ import subprocess
 
 from .baseline import validate_record
 from .catalog_schema import validate_catalog
+from .journal import owner_status
 from .merge import fingerprint
 from .native import parse_json, parse_yaml
 from .plugin_locks import validate_local_pins, validate_locks
@@ -28,13 +29,19 @@ from .schema import (
     validate_machine_profiles,
     within,
 )
-from .storage_locks import inspect_leases, read_source_marker
+from .storage_locks import inspect_leases, read_source_marker, read_staging_marker
 
 _COMMIT_RE = re.compile(r'^[0-9a-f]{40}$')
 _RELEASE_DIR_RE = re.compile(r'^baseline-([0-9a-f]{40})$')
 _ORIGIN_URL_RE = re.compile(
     r'^(?:https://github\.com/|git@github\.com:|ssh://git@github\.com/)([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?$'
 )
+_ALLOWED_GIT_TOP_FILES = frozenset((
+    'HEAD', 'FETCH_HEAD', 'config', 'description', 'index',
+    'packed-refs', 'shallow', 'claude-config-source.json',
+))
+_ALLOWED_GIT_TOP_DIRS = frozenset(('hooks', 'info', 'logs', 'objects', 'refs', 'branches'))
+_ALLOWED_GIT_INFO_FILES = frozenset(('exclude', 'attributes', 'refs'))
 DEFAULT_RELEASE_GRACE_DAYS = 7
 
 
@@ -247,6 +254,61 @@ def verify_disposable_checkout(checkout_dir, expected_slug, expected_commit, *, 
             if old_sha not in (zero_sha, expected_commit) or new_sha != expected_commit:
                 raise ValueError('checkout reflog references additional local commits')
 
+    # Positive allowlist for `.git/` layout & hooks + deterministic metadata fingerprint
+    git_meta_entries = []
+    for item in sorted(git_dir.iterdir(), key=lambda p: p.name):
+        if item.is_symlink():
+            raise ValueError(f'checkout .git contains symlink: {item.name}')
+        if item.is_dir():
+            if item.name not in _ALLOWED_GIT_TOP_DIRS:
+                raise ValueError(f'checkout .git contains unexpected directory: {item.name}')
+            git_meta_entries.append(['dir', item.name])
+        elif item.is_file():
+            if item.name not in _ALLOWED_GIT_TOP_FILES:
+                raise ValueError(f'checkout .git contains unexpected file: {item.name}')
+            if item.name != 'index':
+                git_meta_entries.append(['file', item.name, _file_sha256(item)])
+            else:
+                git_meta_entries.append(['file', 'index'])
+        else:
+            raise ValueError(f'checkout .git contains non-regular entry: {item.name}')
+
+    hooks_dir = git_dir / 'hooks'
+    if hooks_dir.is_dir():
+        for hook in sorted(hooks_dir.iterdir(), key=lambda p: p.name):
+            if hook.is_symlink() or not hook.is_file():
+                raise ValueError(f'checkout .git/hooks contains non-file entry: {hook.name}')
+            if not hook.name.endswith('.sample'):
+                raise ValueError(f'checkout contains local git hook: .git/hooks/{hook.name}')
+            git_meta_entries.append(['hook', hook.name, _file_sha256(hook)])
+
+    info_dir = git_dir / 'info'
+    if info_dir.is_dir():
+        for info_item in sorted(info_dir.iterdir(), key=lambda p: p.name):
+            if info_item.is_symlink() or not info_item.is_file():
+                raise ValueError(f'checkout .git/info contains non-file entry: {info_item.name}')
+            if info_item.name not in _ALLOWED_GIT_INFO_FILES:
+                raise ValueError(f'checkout .git/info contains unexpected file: {info_item.name}')
+            git_meta_entries.append(['info', info_item.name, _file_sha256(info_item)])
+
+    branches_dir = git_dir / 'branches'
+    if branches_dir.is_dir() and any(branches_dir.iterdir()):
+        raise ValueError('checkout .git/branches is non-empty')
+
+    logs_dir = git_dir / 'logs'
+    if logs_dir.is_dir():
+        for log_item in sorted(logs_dir.iterdir(), key=lambda p: p.name):
+            if log_item.is_symlink():
+                raise ValueError(f'checkout .git/logs contains symlink: {log_item.name}')
+            if log_item.name == 'HEAD' and log_item.is_file():
+                git_meta_entries.append(['log', 'HEAD', _file_sha256(log_item)])
+            elif log_item.name == 'refs' and log_item.is_dir():
+                for _p, _ds, fs in os.walk(log_item, followlinks=False, onerror=_raise_walk_error):
+                    if fs:
+                        raise ValueError('checkout .git/logs/refs contains unexpected reflogs')
+            else:
+                raise ValueError(f'checkout .git/logs contains unexpected entry: {log_item.name}')
+
     # Gate 5: Provenance marker (managed or legacy verified)
     marker = read_source_marker(resolved_root)
     if marker is not None:
@@ -349,6 +411,7 @@ def verify_disposable_checkout(checkout_dir, expected_slug, expected_commit, *, 
         'origin_url': origin_url,
         'head_tree': tree_sha,
         'stage_sha256': stage_digest,
+        'git_metadata': git_meta_entries,
         'working_tree': disk_entries,
     })
 
@@ -397,12 +460,22 @@ def _scan_strings_for_sources(value, sources_lexical, sources_resolved, pinned_p
             _scan_strings_for_sources(item, sources_lexical, sources_resolved, pinned_paths, reachable, reachable_slugs)
 
 
-def _add_catalogs_doc(doc, *, machine_roots, catalog_entries, reachable, requires_expansion=True):
+def _add_catalogs_doc(
+    doc,
+    *,
+    machine_roots,
+    catalog_entries,
+    reachable,
+    requires_expansion=True,
+    alias_catalog_map=None,
+):
     for alias, entry in doc['catalogs'].items():
         repo = entry['repo']
         commit = entry['commit'].lower()
         path = entry['path']
         reachable.add((repo.lower(), commit))
+        if alias_catalog_map is not None:
+            alias_catalog_map.setdefault(alias, set()).add((repo, path))
         hint = machine_roots.get(alias) if machine_roots else None
         if hint == 'auto':
             hint = None
@@ -414,6 +487,20 @@ def _add_catalogs_doc(doc, *, machine_roots, catalog_entries, reachable, require
             'checkout_hint': hint,
             'requires_expansion': requires_expansion,
         })
+
+
+def _collect_managed_resource_refs(doc, *, source_label, managed_resource_refs):
+    """Extract (alias, catalog_commit) pins from managed/*.json `resources` entries."""
+    resources = doc.get('resources') if isinstance(doc, dict) else None
+    if not isinstance(resources, dict):
+        return
+    for ref, rec in resources.items():
+        if not isinstance(ref, str) or '@' not in ref or not isinstance(rec, dict):
+            continue
+        alias = ref.split('@', 1)[1]
+        cat_commit = rec.get('catalog_commit')
+        if isinstance(cat_commit, str) and _COMMIT_RE.fullmatch(cat_commit.lower()):
+            managed_resource_refs.append((source_label, alias, cat_commit.lower()))
 
 
 def _add_locks_doc(doc, *, reachable, catalog_entries):
@@ -601,6 +688,8 @@ def plan_sources_and_releases_gc(
     reachable_slugs = set()    # set[(slug_lower, commit_lower)]
     pinned_paths = set()       # set[str(resolved_checkout_path)]
     catalog_entries = []       # list[dict]
+    alias_catalog_map = {}     # alias -> set[(repo, path)]
+    managed_resource_refs = [] # list[(source_label, alias, catalog_commit)]
     root_fingerprints = {}
     blockers = list(upstream_blockers)
     warnings = []
@@ -697,6 +786,7 @@ def plan_sources_and_releases_gc(
                     catalog_entries=catalog_entries,
                     reachable=reachable,
                     requires_expansion=True,
+                    alias_catalog_map=alias_catalog_map,
                 )
             except (OSError, ValueError, SchemaError) as exc:
                 blockers.append({
@@ -830,6 +920,11 @@ def plan_sources_and_releases_gc(
                 doc = parse_json(raw)
                 root_fingerprints[f'{sub}/{entry.name}'] = hashlib.sha256(raw).hexdigest()
                 _scan_strings_for_sources(doc, sources_lexical, sources_resolved, pinned_paths, reachable, reachable_slugs)
+                _collect_managed_resource_refs(
+                    doc,
+                    source_label=f'{sub}/{entry.name}',
+                    managed_resource_refs=managed_resource_refs,
+                )
             except (OSError, ValueError, SchemaError) as exc:
                 blockers.append({
                     'code': f'corrupt_{sub}_file',
@@ -902,6 +997,7 @@ def plan_sources_and_releases_gc(
                         catalog_entries=catalog_entries,
                         reachable=reachable,
                         requires_expansion=True,
+                        alias_catalog_map=alias_catalog_map,
                     )
                 elif kind == 'machine':
                     doc = validate_machine(parse_yaml(raw))
@@ -925,6 +1021,11 @@ def plan_sources_and_releases_gc(
                     doc = parse_json(raw)
                     _scan_strings_for_sources(
                         doc, sources_lexical, sources_resolved, pinned_paths, reachable, reachable_slugs,
+                    )
+                    _collect_managed_resource_refs(
+                        doc,
+                        source_label=f'runs/{rid}/{backup_path.name}',
+                        managed_resource_refs=managed_resource_refs,
                     )
             except (OSError, ValueError, SchemaError, TypeError) as exc:
                 blockers.append({
@@ -1007,6 +1108,7 @@ def plan_sources_and_releases_gc(
                             raise ValueError('release record repo disagrees with slug directory')
                         records.append((alias, doc))
                         record_paths.append(str(rec_file.resolve()))
+                        alias_catalog_map.setdefault(alias, set()).add((doc['repo'], doc['catalog_path']))
                         release_sha_index[(doc['repo'].lower(), commit, alias)] = doc['catalog_sha256']
                     mtime = _max_dir_mtime(rel_dir)
                 except (OSError, ValueError, SchemaError) as exc:
@@ -1028,6 +1130,54 @@ def plan_sources_and_releases_gc(
                     'record_paths': record_paths,
                     'mtime': mtime,
                     'age_days': max(0.0, (now_ts - mtime) / 86400.0),
+                })
+
+        # Resolve historical (alias, catalog_commit) pins from live & `.before` managed states
+        # BEFORE computing release retention so active/managed historical catalogs protect
+        # both their checkouts, external dependencies, and release records.
+        seen_managed_pins = set()
+        for source_label, alias, cat_commit in managed_resource_refs:
+            pin_key = (alias, cat_commit)
+            if pin_key in seen_managed_pins:
+                continue
+            seen_managed_pins.add(pin_key)
+            candidates = sorted(alias_catalog_map.get(alias, ()))
+            # Prefer known (repo, path) candidates whose checkout exists on disk
+            existing_candidates = [
+                (repo, path)
+                for repo, path in candidates
+                if (state_root / 'sources' / repo.replace('/', '--') / cat_commit).is_dir()
+            ]
+            chosen = existing_candidates or candidates
+            if chosen:
+                for repo, path in chosen:
+                    reachable.add((repo.lower(), cat_commit))
+                    catalog_entries.append({
+                        'alias': alias,
+                        'repo': repo,
+                        'commit': cat_commit,
+                        'path': path,
+                        'checkout_hint': None,
+                        'requires_expansion': True,
+                    })
+            else:
+                # Alias cannot be mapped to a known (repo, path) -> conservatively pin any
+                # checkout on disk at cat_commit and Fail-Closed block sources/releases GC!
+                if sources_lexical.is_dir() and not sources_lexical.is_symlink():
+                    for sd in sorted(sources_lexical.iterdir(), key=lambda p: p.name):
+                        if sd.is_symlink() or not sd.is_dir():
+                            continue
+                        co = sd / cat_commit
+                        if co.is_dir() and not co.is_symlink():
+                            pinned_paths.add(str(co.resolve()))
+                            reachable_slugs.add((sd.name.lower(), cat_commit))
+                blockers.append({
+                    'code': 'unresolved_managed_catalog_commit',
+                    'path': ['gc', 'sources', alias, cat_commit],
+                    'reason': (
+                        f'受管状态 {source_label} 引用了历史 catalog {alias}@{cat_commit[:8]}，'
+                        '但无法确定其仓库归属并展开外部依赖，已保守阻断 sources 与 releases 清理。'
+                    ),
                 })
 
         for repo_lower, items in sorted(releases_by_repo.items()):
@@ -1052,6 +1202,50 @@ def plan_sources_and_releases_gc(
                         })
                 else:
                     release_candidates.append(item)
+
+    # Also resolve managed_resource_refs when releases_dir does not exist at all!
+    if not releases_dir.is_dir() and managed_resource_refs:
+        seen_managed_pins = set()
+        for source_label, alias, cat_commit in managed_resource_refs:
+            pin_key = (alias, cat_commit)
+            if pin_key in seen_managed_pins:
+                continue
+            seen_managed_pins.add(pin_key)
+            candidates = sorted(alias_catalog_map.get(alias, ()))
+            existing_candidates = [
+                (repo, path)
+                for repo, path in candidates
+                if (state_root / 'sources' / repo.replace('/', '--') / cat_commit).is_dir()
+            ]
+            chosen = existing_candidates or candidates
+            if chosen:
+                for repo, path in chosen:
+                    reachable.add((repo.lower(), cat_commit))
+                    catalog_entries.append({
+                        'alias': alias,
+                        'repo': repo,
+                        'commit': cat_commit,
+                        'path': path,
+                        'checkout_hint': None,
+                        'requires_expansion': True,
+                    })
+            else:
+                if sources_lexical.is_dir() and not sources_lexical.is_symlink():
+                    for sd in sorted(sources_lexical.iterdir(), key=lambda p: p.name):
+                        if sd.is_symlink() or not sd.is_dir():
+                            continue
+                        co = sd / cat_commit
+                        if co.is_dir() and not co.is_symlink():
+                            pinned_paths.add(str(co.resolve()))
+                            reachable_slugs.add((sd.name.lower(), cat_commit))
+                blockers.append({
+                    'code': 'unresolved_managed_catalog_commit',
+                    'path': ['gc', 'sources', alias, cat_commit],
+                    'reason': (
+                        f'受管状态 {source_label} 引用了历史 catalog {alias}@{cat_commit[:8]}，'
+                        '但无法确定其仓库归属并展开外部依赖，已保守阻断 sources 与 releases 清理。'
+                    ),
+                })
 
     # Root 9: Git-object-verified two-level indirect expansion for ALL collected catalog entries
     expanded_cache = set()
@@ -1113,6 +1307,38 @@ def plan_sources_and_releases_gc(
                         continue
                     entry_resolved = str(entry.resolve())
                     if lease_info['active_leases'] or entry_resolved in protected_staging_dirs:
+                        continue
+                    # Strictly require tool staging provenance marker + matching slug + confirmed exited owner!
+                    try:
+                        staging_marker = read_staging_marker(entry)
+                    except (OSError, ValueError, TypeError) as exc:
+                        warnings.append({
+                            'code': 'unknown_staging_directory',
+                            'path': ['gc', 'sources', slug_dir.name, entry.name],
+                            'reason': f'目录 sources/{slug_dir.name}/{entry.name} 来源标记无效（{exc}），保守保留不删，请人工核查。',
+                        })
+                        continue
+                    if staging_marker is None:
+                        warnings.append({
+                            'code': 'unknown_staging_directory',
+                            'path': ['gc', 'sources', slug_dir.name, entry.name],
+                            'reason': f'目录 sources/{slug_dir.name}/{entry.name} 缺少工具暂存来源标记，无法证明由 claude-config 创建，已保留不删。',
+                        })
+                        continue
+                    if staging_marker['repo'].replace('/', '--').lower() != slug_dir.name.lower():
+                        warnings.append({
+                            'code': 'unknown_staging_directory',
+                            'path': ['gc', 'sources', slug_dir.name, entry.name],
+                            'reason': f'暂存目录 sources/{slug_dir.name}/{entry.name} 的来源仓库与目录名不匹配，已保留不删。',
+                        })
+                        continue
+                    marker_proc = owner_status(staging_marker['owner'])
+                    if marker_proc != 'exited':
+                        warnings.append({
+                            'code': 'active_staging_directory',
+                            'path': ['gc', 'sources', slug_dir.name, entry.name],
+                            'reason': f'暂存目录 sources/{slug_dir.name}/{entry.name} 所属进程状态为 {marker_proc}，未确认退出前保留不删。',
+                        })
                         continue
                     if selected and not unique_blockers:
                         try:

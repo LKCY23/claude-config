@@ -22,7 +22,7 @@ _TX_ID_RE = re.compile(r'^[0-9a-f]{32}$')
 _RUN_ID_RE = re.compile(r'^[0-9a-f]{32}$')
 _COMMIT_RE = re.compile(r'^[0-9a-f]{40}$')
 _RELEASE_DIR_RE = re.compile(r'^baseline-[0-9a-f]{40}$')
-_TRASH_NAME_RE = re.compile(r'^[0-9]{4}-(\.fetch-[A-Za-z0-9._-]{1,115}|[A-Za-z0-9][A-Za-z0-9._-]{0,122})$')
+_TRASH_NAME_RE = re.compile(r'^[0-9]{4,}-(\.fetch-[A-Za-z0-9._-]{1,115}|[A-Za-z0-9][A-Za-z0-9._-]{0,122})$')
 _VALID_TRASH_CATEGORIES = frozenset(('runs', 'sources', 'releases'))
 _VALID_ENTRY_STATES = frozenset(('planned', 'moving', 'staged', 'deleting', 'deleted'))
 _VALID_TX_STATUSES = frozenset(('staging', 'purging', 'completed'))
@@ -144,26 +144,79 @@ def _partial_source_tree_fingerprint(root):
     return fingerprint(entries), total_bytes
 
 
-def _inspect_remaining_tree(trash_path):
-    """Best-effort inspection of a trash target after a failed or interrupted rmtree()."""
+def _inspect_remaining_tree(trash_path, *, allow_source_symlinks=False):
+    """Inspect a trash target after a failed or interrupted rmtree().
+
+    Returns (still_exists, remaining_bytes_or_none, remaining_fp_or_none, fully_readable).
+    When the tree cannot be completely read (e.g. PermissionError), remaining_bytes is None
+    and fully_readable is False so callers never invent fake reclaimed bytes.
+    """
     trash_path = Path(trash_path)
+    if trash_path.is_symlink():
+        return True, None, None, False
     if not trash_path.exists():
-        return False, 0, None
+        return False, 0, None, True
     try:
+        if allow_source_symlinks:
+            fp, total_bytes = _partial_source_tree_fingerprint(trash_path)
+            return True, total_bytes, fp, True
         fp, _, total_bytes = directory_content_sha256(trash_path)
-        return True, total_bytes, fp
+        return True, total_bytes, fp, True
     except (OSError, ValueError):
-        total = 0
-        try:
-            for parent, _dirs, files in os.walk(trash_path, followlinks=False):
-                for name in files:
-                    try:
-                        total += (Path(parent) / name).lstat().st_size
-                    except OSError:
-                        pass
-        except OSError:
-            pass
-        return True, total, None
+        return True, None, None, False
+
+
+def _verify_trash_entry_before_rmtree(trash_path, entry, expected_fp, *, is_partial=False):
+    """Re-verify exact trash directory content right before irreversible rmtree().
+
+    Raises PlanStale (leaving manifest and trash directory intact) if any unreviewed
+    file was added or modified after staging/preview.
+    """
+    trash_path = Path(trash_path)
+    if trash_path.is_symlink():
+        raise PlanStale(
+            'GC trash target became a symlink before purge',
+            path=trash_path,
+            expected=expected_fp,
+            actual=None,
+            phase='execution',
+        )
+    if not trash_path.exists():
+        return
+    rel_parts = PurePosixPath(entry['relative_path']).parts
+    is_source_checkout = (
+        entry.get('category') == 'sources'
+        and len(rel_parts) == 3
+        and _COMMIT_RE.fullmatch(rel_parts[2]) is not None
+    )
+    try:
+        if is_partial:
+            if is_source_checkout:
+                actual_fp, _ = _partial_source_tree_fingerprint(trash_path)
+            else:
+                _verify_no_symlinks_tree(trash_path)
+                actual_fp, _, _ = directory_content_sha256(trash_path)
+        elif is_source_checkout:
+            from .gc_reachability import verify_disposable_checkout
+            actual_fp = verify_disposable_checkout(trash_path, rel_parts[1], rel_parts[2])['fingerprint']
+        else:
+            actual_fp, _, _ = directory_content_sha256(trash_path)
+    except (OSError, ValueError) as exc:
+        raise PlanStale(
+            f'GC trash target failed pre-purge verification ({exc})',
+            path=trash_path,
+            expected=expected_fp,
+            actual=None,
+            phase='execution',
+        ) from exc
+    if actual_fp != expected_fp:
+        raise PlanStale(
+            'GC trash target changed before irreversible deletion; preserving manifest and contents.',
+            path=trash_path,
+            expected=expected_fp,
+            actual=actual_fp,
+            phase='execution',
+        )
 
 
 def _encode_manifest(manifest):
@@ -179,7 +232,8 @@ def validate_manifest(value, tx_id, state_root):
         raise ValueError('Unsupported GC trash manifest schema')
     if value.get('tx_id') != tx_id:
         raise ValueError('GC trash manifest tx_id disagrees with directory name')
-    if value.get('status') not in _VALID_TX_STATUSES:
+    status = value.get('status')
+    if not isinstance(status, str) or status not in _VALID_TX_STATUSES:
         raise ValueError('Invalid GC trash manifest status')
     if not isinstance(value.get('plan_id'), str) or not re.fullmatch(r'[0-9a-f]{64}', value['plan_id']):
         raise ValueError('Invalid GC trash manifest plan_id')
@@ -201,7 +255,7 @@ def validate_manifest(value, tx_id, state_root):
             raise ValueError('GC trash manifest entry must be an object')
         closed(row, _ENTRY_KEYS, _ENTRY_KEYS, 'GC trash manifest entry')
         category = row.get('category')
-        if category not in _VALID_TRASH_CATEGORIES:
+        if not isinstance(category, str) or category not in _VALID_TRASH_CATEGORIES:
             raise ValueError(f'Invalid GC trash entry category: {category!r}')
         rel = row.get('relative_path')
         if not isinstance(rel, str) or not rel or rel.startswith('/') or '\\' in rel:
@@ -236,8 +290,9 @@ def validate_manifest(value, tx_id, state_root):
             raise ValueError(f'Duplicate GC trash entry name: {trash_name}')
         seen_trash.add(trash_key)
 
-        if row.get('state') not in _VALID_ENTRY_STATES:
-            raise ValueError(f"Invalid GC trash entry state: {row.get('state')}")
+        row_state = row.get('state')
+        if not isinstance(row_state, str) or row_state not in _VALID_ENTRY_STATES:
+            raise ValueError(f"Invalid GC trash entry state: {row_state!r}")
         orig = row.get('original_path')
         if not isinstance(orig, str) or not Path(orig).is_absolute():
             raise ValueError('GC trash original_path must be absolute')
@@ -564,17 +619,26 @@ class TrashTransaction:
             trash_path = self.tx_dir / entry['trash_name']
             before_bytes = entry.get('logical_bytes', 0)
             before_fp = entry.get('content_fingerprint')
+            _verify_trash_entry_before_rmtree(trash_path, entry, before_fp, is_partial=False)
             entry['state'] = 'deleting'
             self._save_manifest()
+            _verify_trash_entry_before_rmtree(trash_path, entry, before_fp, is_partial=False)
+            is_src = entry.get('category') == 'sources'
             try:
                 _safe_rmtree(
                     trash_path,
                     self.tx_dir,
-                    allow_internal_symlinks=(entry.get('category') == 'sources'),
+                    allow_internal_symlinks=is_src,
                 )
             except BaseException:
-                still_exists, rem_bytes, rem_fp = _inspect_remaining_tree(trash_path)
-                removed_bytes = max(0, before_bytes - rem_bytes) if (not still_exists or rem_fp != before_fp) else 0
+                still_exists, rem_bytes, rem_fp, readable = _inspect_remaining_tree(
+                    trash_path,
+                    allow_source_symlinks=is_src,
+                )
+                if readable:
+                    removed_bytes = max(0, before_bytes - rem_bytes) if (not still_exists or rem_fp != before_fp) else 0
+                else:
+                    removed_bytes = 0
                 if on_partial is not None:
                     on_partial(entry, removed_bytes, rem_bytes, still_exists)
                 raise
@@ -633,19 +697,29 @@ def resume_trash_transaction(
             trash_path = tx_dir / entry['trash_name']
             before_bytes = rec.get('current_bytes', 0)
             before_fp = rec.get('current_content_fingerprint')
+            is_partial = status == 'partial_purge_in_trash'
+            _verify_trash_entry_before_rmtree(trash_path, entry, before_fp, is_partial=is_partial)
             entry['state'] = 'deleting'
             atomic_write(manifest_path, _encode_manifest(manifest), 0o600)
+            _verify_trash_entry_before_rmtree(trash_path, entry, before_fp, is_partial=is_partial)
             if on_entry_started is not None:
                 on_entry_started(entry)
+            is_src = entry.get('category') == 'sources'
             try:
                 _safe_rmtree(
                     trash_path,
                     tx_dir,
-                    allow_internal_symlinks=(entry.get('category') == 'sources'),
+                    allow_internal_symlinks=is_src,
                 )
             except BaseException:
-                still_exists, rem_bytes, rem_fp = _inspect_remaining_tree(trash_path)
-                removed_bytes = max(0, before_bytes - rem_bytes) if (not still_exists or rem_fp != before_fp) else 0
+                still_exists, rem_bytes, rem_fp, readable = _inspect_remaining_tree(
+                    trash_path,
+                    allow_source_symlinks=is_src,
+                )
+                if readable:
+                    removed_bytes = max(0, before_bytes - rem_bytes) if (not still_exists or rem_fp != before_fp) else 0
+                else:
+                    removed_bytes = 0
                 if on_entry_partial is not None:
                     on_entry_partial(entry, removed_bytes, rem_bytes, still_exists)
                 raise

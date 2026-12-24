@@ -735,6 +735,7 @@ class PluginManager:
         needs_native = not remove_op.unchanged()
         native_operations = []
         if needs_native:
+            remove_op.preflight()
             for path in remove_op.paths:
                 _, snap = snapshot_read(path)
                 require(path not in m.sources or m.sources[path] == snap, 'Native metadata changed during planning')

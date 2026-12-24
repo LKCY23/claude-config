@@ -29,7 +29,15 @@ class FakeInstaller:
         verb = args[1]
         if verb == 'marketplace':
             if args[2] == 'remove':
-                config.get('marketplaces', {}).pop(args[3], None)
+                if operation.agent == 'claude-code':
+                    path = operation.root / 'plugins/known_marketplaces.json'
+                    if path.exists():
+                        known = json.loads(path.read_text())
+                        known.pop(args[3], None)
+                        atomic_write(path, json.dumps(known).encode())
+                    config.get('extraKnownMarketplaces', {}).pop(args[3], None)
+                else:
+                    config.get('marketplaces', {}).pop(args[3], None)
                 atomic_write(operation.config, render_native(operation.agent, content, config))
                 if self.after:
                     self.after(operation, args)

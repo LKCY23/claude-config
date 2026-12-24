@@ -87,7 +87,7 @@ def rollback_plan(manager, run, *, preserve_native_metadata_after=None):
     native_operations, steps, virtual = [], [], {}
     seen = set()
     for row in reversed(journal['operations']):
-        if row.get('action') == 'native_plugin' and row.get('status') == 'unchanged':
+        if row.get('action') in ('native_plugin', 'native_plugin_remove') and row.get('status') == 'unchanged':
             continue
         if row.get('kind') == 'native-plugin':
             require(not hasattr(manager, 'app'), 'App recovery cannot operate native Agent plugins')

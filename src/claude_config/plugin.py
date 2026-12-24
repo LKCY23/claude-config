@@ -60,6 +60,12 @@ def summary(report, *, color=False):
             lines.append(style('  · 配置仓库远端检查失败（已降级按本地仓库继续规划）', 'muted', color=color))
         if not report.get('preview_only', True):
             lines.append(style('  · 会话效果：未验证；如有需要请重新加载插件或重开会话', 'muted', color=color))
+            if intent['action'] == 'remove':
+                lines.append(style(
+                    '  · 延迟回收说明：本次移除运行将作为当前 managed 状态的 Tier 0 溯源锚点保留以支持 rollback；'
+                    '后续有新的非空 apply 更新 managed 状态且本次运行滚出 --keep-runs 窗口后，再运行 gc --only baselines 与 gc --only sources --include-unreferenced-sources 释放空间。',
+                    'muted', color=color,
+                ))
         return '\n'.join(lines)
     if report.get('errors') and 'plugins' not in report:
         return badge('error', '插件操作未完成。', color=color)
@@ -127,7 +133,7 @@ def main(argv=None):
     operation = 'plugin'
     context = {}
     try:
-        parser = ReportParser(prog='claude-config plugin', description='Manage one declared Claude Code or Antigravity plugin with a checked Profile/native transaction.')
+        parser = ReportParser(prog='claude-config plugin', description='Manage one declared Claude Code or Antigravity plugin with a checked Profile/native transaction.', allow_abbrev=False)
         parser.add_argument('action', choices=('install', 'upgrade', 'unlock', 'enable', 'disable', 'remove', 'list', 'status'))
         parser.add_argument('plugin', nargs='?', help='name@catalog, or an unambiguous short name')
         parser.add_argument('--agent', required=True, choices=('claude-code', 'antigravity'))
@@ -153,8 +159,8 @@ def main(argv=None):
         parser.add_argument('--verbose', action='store_true', help='显示完整保留决策与细粒度输出')
         args = parser.parse_args(argv)
         context = {'agent_type': args.agent}
-        if args.action == 'remove' and args.agent != 'antigravity':
-            raise UsageError('remove is currently supported for --agent antigravity only')
+        if args.action == 'remove' and args.agent not in ('antigravity', 'claude-code'):
+            raise UsageError('remove is currently supported for --agent claude-code and antigravity only')
         mode = args.format
         operation = 'plugin-' + args.action
         query = args.action in ('list', 'status')

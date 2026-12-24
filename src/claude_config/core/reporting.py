@@ -39,7 +39,8 @@ ACTION_LABELS = {'add': '新增', 'overwrite': '覆盖', 'replace': '整体替�
                  'keep_target': '保留本机值', 'skip': '本次跳过',
                  'delete': '删除', 'unchanged': '无变化', 'conflict': '尚未解决',
                  'residual': '保留旧 Profile 留下的内容'}
-ACTION_LABELS.update(adopt_existing='接管现有插件', native_install='安装插件', native_update='更新插件')
+ACTION_LABELS.update(adopt_existing='接管现有插件', native_install='安装插件', native_update='更新插件',
+                     native_plugin_remove='移除原生插件', residual_forget='清理孤立管理记录')
 ACTION_LABELS['replace_existing'] = '更新既有插件版本'
 ACTION_LABELS.update(coalesce_snapshot='合并相同的恢复副本', combine_client_fields='合成客户端配置写入', framework_install='安装新版框架',
                      retire_legacy_code='退役旧代码', framework_install_receipt='记录安装文件')
@@ -81,7 +82,9 @@ OWNER_LABELS = {'framework-install': '框架文件', 'resource-baseline': '资�
                 'gc:reports': '历史报告清理', 'gc:runs': '历史运行清理',
                 'gc:gc_trash': '残留事务垃圾清理',
                 'gc:sources': '源码缓存清理', 'gc:releases': '发布记录清理',
-                'gc:baselines': '孤立资源基线清理'}
+                'gc:baselines': '孤立资源基线清理',
+                'plugin-remove': '插件文件移除', 'plugin-remove-config': '插件配置清理',
+                'residual-forget': '孤立残留记录清理'}
 ACTION_LABELS.update({'compress': '无损压缩', 'resume_purge': '续删事务垃圾', 'delete_batch': '批量删除'})
 STATUS_LABELS = {'passed': '通过', 'blocked': '不通过', 'failed': '失败',
                  'not_verified': '未验证', 'skipped': '未检查', 'warning': '警告',

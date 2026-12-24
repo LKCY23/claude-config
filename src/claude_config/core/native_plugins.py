@@ -108,7 +108,7 @@ def validate_native_row(row, operation):
         require(row['recovery_error']['code'] == 'native_recovery_blocked' and all(isinstance(value, str) for value in row['recovery_error'].values()),
                 'Invalid native recovery error')
     require(row['kind'] == 'native-plugin' and row['path'] == str(operation.root) and row['owner'] == 'native-plugins'
-            and row['action'] in ('native_plugin', 'native_plugin_restore') and type(row['safe_recovery']) is bool, 'Invalid native journal identity')
+            and row['action'] in ('native_plugin', 'native_plugin_restore', 'native_plugin_remove') and type(row['safe_recovery']) is bool, 'Invalid native journal identity')
     require(isinstance(row['operation_id'], str) and re.fullmatch(r'[0-9a-f]{64}', row['operation_id'])
             and row['status'] in ('started', 'applied', 'rolled_back', 'recovery_conflict'), 'Invalid native journal state')
     for world in (row['before'], *([row['after']] if 'after' in row else [])):
@@ -169,10 +169,13 @@ def masked(value, paths):
 
 class PluginOperation:
     def __init__(self, definition, runner=None):
-        closed(definition, ('agent', 'root', 'user_config', 'executable', 'executable_snapshot', 'plugins'),
+        closed(definition, ('agent', 'root', 'user_config', 'executable', 'executable_snapshot', 'plugins', 'mode'),
                ('agent', 'root', 'user_config', 'executable', 'executable_snapshot', 'plugins'), 'native plugin operation')
         require(definition['agent'] in ('claude-code', 'codex') and isinstance(definition['plugins'], list) and definition['plugins'], 'Invalid plugin operation agent or selection')
         self.definition = deepcopy(definition)
+        self.mode = definition.get('mode', 'install')
+        require(self.mode in ('install', 'remove'), 'Invalid plugin operation mode')
+        require(self.mode == 'install' or definition['agent'] == 'claude-code', 'Native plugin remove is currently supported for Claude Code only')
         self.agent = definition['agent']
         self.root = Path(definition['root'])
         require(self.root.is_absolute() and Path(definition['executable']).is_absolute(), 'Native plugin binding must be absolute')
@@ -180,10 +183,16 @@ class PluginOperation:
         self.user_config = Path(definition['user_config']) if definition['user_config'] else None
         self.plugins = definition['plugins']
         for item in self.plugins:
-            closed(item, ('ref', 'desired', 'previous', 'adoption', 'replacement'), ('ref', 'desired', 'previous'), 'native plugin action')
+            closed(item, ('ref', 'desired', 'previous', 'adoption', 'replacement', 'remove_marketplace'), ('ref', 'desired', 'previous'), 'native plugin action')
+            if 'remove_marketplace' in item:
+                require(self.mode == 'remove' and type(item['remove_marketplace']) is bool, 'Invalid remove_marketplace option')
             validate_receipt(item['desired'])
             if item['previous']:
                 validate_receipt(item['previous'])
+            if self.mode == 'remove':
+                require(item['previous'] is not None and item['desired'] == item['previous']
+                        and 'adoption' not in item and 'replacement' not in item,
+                        'Remove operation requires an exact managed plugin receipt')
             if 'adoption' in item:
                 closed(item['adoption'], ('registration_root',), ('registration_root',), 'plugin adoption')
                 require(isinstance(item['adoption']['registration_root'], str) and Path(item['adoption']['registration_root']).is_absolute()
@@ -229,6 +238,12 @@ class PluginOperation:
         require(file_fingerprint(self.definition['executable']) == self.definition['executable_snapshot'], 'Native installer binary changed')
         for path in self.paths:
             file_fingerprint(path)
+        if self.mode == 'remove':
+            for item in self.plugins:
+                parent = self.cache_parent(item['desired'])
+                if parent.exists():
+                    require(not image_in_use(parent), 'Plugin image is in use; stop the session before removing')
+            return
         for item in self.plugins:
             old = item['previous'] or item.get('replacement')
             if old and old['version'] != item['desired']['version']:
@@ -402,7 +417,8 @@ class PluginOperation:
 
     def capture(self, run_dir, index):
         self._restore_work = run_dir
-        row = {'kind': 'native-plugin', 'path': str(self.root), 'owner': 'native-plugins', 'action': 'native_plugin',
+        row = {'kind': 'native-plugin', 'path': str(self.root), 'owner': 'native-plugins',
+               'action': 'native_plugin_remove' if self.mode == 'remove' else 'native_plugin',
                'operation_id': self.identifier, 'definition': self.definition, 'before': self.world(), 'status': 'started',
                'backups': {}, 'safe_recovery': False}
         paths = [*self.paths, *(Path(path) for path in historical_backup_paths(row))]
@@ -418,6 +434,63 @@ class PluginOperation:
     def perform(self, row, work):
         self._active_row = row
         row['plugin_actions'] = []
+        if self.mode == 'remove':
+            for item in self.plugins:
+                desired = item['desired']
+                remove_mkt = bool(item.get('remove_marketplace'))
+                actual = self.native(desired)
+                cfg_now = self._config()
+                has_enabled_entry = desired['selector'] in mapping(cfg_now.get('enabledPlugins', {}), 'native plugin enablement')
+                has_market_decl = remove_mkt and desired['marketplace'] in mapping(cfg_now.get('extraKnownMarketplaces', {}), 'native marketplace declarations')
+                parent = self.cache_parent(desired)
+                retained = set(desired.get('retained_versions', []))
+                has_owned_cache = parent.exists() and any(
+                    child.is_dir() and not child.is_symlink() and child.name not in retained
+                    for child in parent.iterdir()
+                )
+                needs_work = actual['installed'] or (remove_mkt and actual['marketplace']) or has_enabled_entry or has_market_decl or has_owned_cache
+                action = {'selector': desired['selector'], 'action': 'remove' if needs_work else 'unchanged', 'status': 'started'}
+                row['plugin_actions'].append(action)
+                if getattr(self, 'checkpoint', None):
+                    self.checkpoint(row)
+                if actual['installed']:
+                    self.remove(desired, work)
+                if remove_mkt and self.native(desired)['marketplace']:
+                    self._call(['plugin', 'marketplace', 'remove', desired['marketplace']], work)
+                content, cfg_fp = snapshot_read(self.config)
+                if cfg_fp['exists']:
+                    cfg = parse_native(self.agent, content)
+                    mutated = False
+                    enabled_map = cfg.get('enabledPlugins')
+                    if isinstance(enabled_map, dict) and desired['selector'] in enabled_map:
+                        del enabled_map[desired['selector']]
+                        mutated = True
+                    if remove_mkt:
+                        extra_map = cfg.get('extraKnownMarketplaces')
+                        if isinstance(extra_map, dict) and desired['marketplace'] in extra_map:
+                            del extra_map[desired['marketplace']]
+                            mutated = True
+                    if mutated:
+                        atomic_write(self.config, render_native(self.agent, content, cfg), cfg_fp.get('mode', 0o600))
+                if parent.exists():
+                    for version_root in sorted(parent.iterdir()):
+                        if not version_root.is_dir() or version_root.is_symlink():
+                            continue
+                        version = version_root.name
+                        if version in retained:
+                            continue
+                        matching = [pin for pin in desired['history'] if cache_version(self.agent, pin) == version]
+                        require(len(matching) == 1, 'Removal cannot delete an unknown plugin version directory')
+                        require(image_fingerprint(version_root) == desired['history'][matching[0]]['image'],
+                                'Managed plugin cache image changed during removal')
+                        require(not image_in_use(version_root), 'Plugin cache image is in use during removal')
+                        shutil.rmtree(version_root)
+                    if not any(parent.iterdir()):
+                        parent.rmdir()
+                action['status'] = 'completed'
+                if getattr(self, 'checkpoint', None):
+                    self.checkpoint(row)
+            return
         for item in self.plugins:
             desired = item['desired']
             adoption = item.get('adoption', item.get('replacement', {}))
@@ -444,6 +517,30 @@ class PluginOperation:
                 self.checkpoint(row)
 
     def unchanged(self, *, documents=None, dir_cache=None):
+        if self.mode == 'remove':
+            for item in self.plugins:
+                desired = item['desired']
+                remove_mkt = bool(item.get('remove_marketplace'))
+                actual = self.native(desired, documents=documents, dir_cache=dir_cache)
+                if actual['installed']:
+                    return False
+                if remove_mkt and actual['marketplace']:
+                    return False
+                cfg = self._config(documents)
+                if desired['selector'] in mapping(cfg.get('enabledPlugins', {}), 'native plugin enablement'):
+                    return False
+                if remove_mkt and desired['marketplace'] in mapping(cfg.get('extraKnownMarketplaces', {}), 'native marketplace declarations'):
+                    return False
+                parent = self.cache_parent(desired)
+                cache_val = dir_cache.get(parent) if dir_cache is not None else None
+                if cache_val is None:
+                    cache_val = directory_fingerprint(parent)
+                    if dir_cache is not None:
+                        dir_cache[parent] = cache_val
+                retained = set(desired.get('retained_versions', []))
+                if any(name.split('/')[0] not in retained for name in cache_val['entries']):
+                    return False
+            return True
         for item in self.plugins:
             desired = item['desired']
             actual = self.native(
@@ -468,7 +565,11 @@ class PluginOperation:
             desired = item['desired']
             prior = self.prior_receipt(row, desired)
             actual = self.native(desired, item.get('adoption', item.get('replacement', {})).get('registration_root'))
-            if actual['installed']:
+            if self.mode == 'remove':
+                if actual['installed']:
+                    require(prior is not None and all(actual[key] == prior[key] for key in ('version', 'image', 'enabled')),
+                            'Interrupted uninstaller left an unknown plugin state')
+            elif actual['installed']:
                 choices = [desired] + ([prior] if prior else [])
                 require(any(all(actual[key] == candidate[key] for key in ('version', 'image', 'enabled')) for candidate in choices),
                         'Interrupted installer left an unknown plugin state')
@@ -558,6 +659,25 @@ class PluginOperation:
 
     def verify(self, row):
         require(row['safe_recovery'], 'Native plugin side effects exceed the planned ownership')
+        if self.mode == 'remove':
+            for item in self.plugins:
+                desired = item['desired']
+                actual = self.native(desired)
+                require(not actual['installed'], 'Native plugin is still installed after removal')
+                if item.get('remove_marketplace'):
+                    require(not actual['marketplace'], 'Native marketplace registration still exists after removal')
+                cfg = self._config()
+                require(desired['selector'] not in mapping(cfg.get('enabledPlugins', {}), 'native plugin enablement'),
+                        'Native plugin enablement entry still exists after removal')
+                if item.get('remove_marketplace'):
+                    require(desired['marketplace'] not in mapping(cfg.get('extraKnownMarketplaces', {}), 'native marketplace declarations'),
+                            'Native marketplace declaration still exists after removal')
+                parent = self.cache_parent(desired)
+                retained = set(desired.get('retained_versions', []))
+                if parent.exists():
+                    remaining_versions = {name.split('/')[0] for name in directory_fingerprint(parent)['entries']}
+                    require(remaining_versions <= retained, 'Managed plugin cache still remains after removal')
+            return
         for item in self.plugins:
             desired = item['desired']
             actual = self.native(desired)
@@ -618,9 +738,11 @@ class PluginOperation:
                     if actual['installed']:
                         self.remove(desired, work)
                     if previous:
+                        if not actual.get('marketplace'):
+                            self._call(['plugin', 'marketplace', 'add', desired['market_root']], work)
                         manifest_path = Path(desired['manifest'])
-                        content, _ = snapshot_read(manifest_path)
-                        manifests.setdefault(manifest_path, content)
+                        content, manifest_fp = snapshot_read(manifest_path)
+                        manifests.setdefault(manifest_path, (content, manifest_fp.get('mode', 0o600)))
                         parent_before = row['before']['directories'][str(self.cache_parent(desired))]
                         versions = {name.split('/')[0] for name in parent_before['entries']}
                         order = sorted(version for version in previous['history'] if cache_version(self.agent, version) in versions and version != previous['version']) + [previous['version']]
@@ -630,13 +752,13 @@ class PluginOperation:
                             document = parse_json(content)
                             plugin = next(entry for entry in document['plugins'] if entry['name'] == desired['selector'].split('@')[0])
                             plugin['source'] = './' + Path(historical['source']).relative_to(Path(desired['market_root'])).as_posix()
-                            atomic_write(manifest_path, (json.dumps(document, indent=2) + '\n').encode())
+                            atomic_write(manifest_path, (json.dumps(document, indent=2) + '\n').encode(), manifest_fp.get('mode', 0o600))
                             self.install({**previous, 'version': version}, work)
                         if self.native(previous)['enabled'] != previous['enabled']:
                             self.enable(previous, work)
             finally:
-                for path, content in manifests.items():
-                    atomic_write(path, content)
+                for path, (content, mode) in manifests.items():
+                    atomic_write(path, content, mode)
             for item in self.plugins:
                 receipt = item['desired']
                 parent = self.cache_parent(receipt)

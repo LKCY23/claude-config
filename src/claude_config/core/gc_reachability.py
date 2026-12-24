@@ -1059,7 +1059,7 @@ def plan_sources_and_releases_gc(
         # (preserving explicit historical `catalog_roots` hints for Root 9 expansion).
         classified_ops = []
         for op in journal.get('operations', []):
-            if op.get('kind') == 'native-plugin' or op.get('action') == 'native_plugin':
+            if op.get('kind') == 'native-plugin' or op.get('action') in ('native_plugin', 'native_plugin_remove'):
                 continue
             if op.get('status') in ('planned', 'unchanged'):
                 continue

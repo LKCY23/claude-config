@@ -299,7 +299,7 @@ class PluginManagementTests(ResourceFixture):
     def test_cli_unknown_action_never_loads_machine(self):
         with patch('claude_config.plugin.ProfileManager', side_effect=AssertionError('must not load')):
             with contextlib.redirect_stdout(io.StringIO()):
-                self.assertNotEqual(main(['remove', 'tiny', '--agent', 'claude-code', '--format', 'json']), 0)
+                self.assertNotEqual(main(['bogus', 'tiny', '--agent', 'claude-code', '--format', 'json']), 0)
 
     def test_query_does_not_create_state(self):
         report = self.service().inventory()

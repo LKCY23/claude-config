@@ -14,6 +14,7 @@ import subprocess
 
 from .baseline import validate_record
 from .catalog_schema import validate_catalog
+from .gc_trash import is_macos_finder_ds_store
 from .journal import owner_status
 from .merge import fingerprint
 from .native import parse_json, parse_yaml
@@ -214,10 +215,26 @@ def verify_disposable_checkout(checkout_dir, expected_slug, expected_commit, *, 
         raise ValueError(f'origin repo ({repo}) disagrees with expected repo ({expected_repo})')
 
     # Gate 3: Status (--ignored) empty + ls-files -v all uppercase H
-    st_res = git_readonly(resolved_root, 'status', '--porcelain', '--untracked-files=all', '--ignored')
+    st_res = git_readonly(resolved_root, 'status', '--porcelain', '-z', '--untracked-files=all', '--ignored', text=False)
     if st_res.returncode != 0:
         raise ValueError('git status failed')
-    if st_res.stdout.strip():
+    if st_res.stdout:
+        tokens = [tok for tok in st_res.stdout.split(b'\0') if tok]
+        only_finder_ds_store = bool(tokens)
+        for tok in tokens:
+            if len(tok) < 4 or tok[:2] not in (b'??', b'!!') or tok[2:3] != b' ':
+                only_finder_ds_store = False
+                break
+            try:
+                rel_str = tok[3:].decode('utf-8')
+            except UnicodeDecodeError:
+                only_finder_ds_store = False
+                break
+            if not is_macos_finder_ds_store(resolved_root / rel_str):
+                only_finder_ds_store = False
+                break
+        if only_finder_ds_store:
+            raise ValueError('working tree contains only macOS Finder .DS_Store (remove manually if confirmed safe, then re-run gc)')
         raise ValueError('working tree has modified, untracked, or ignored files')
 
     ls_v = git_readonly(resolved_root, 'ls-files', '-v', '-z', text=False)
@@ -1163,6 +1180,8 @@ def plan_sources_and_releases_gc(
     elif releases_dir.is_dir():
         releases_by_repo = {}
         for slug_dir in sorted(releases_dir.iterdir(), key=lambda p: p.name):
+            if is_macos_finder_ds_store(slug_dir):
+                continue
             if slug_dir.is_symlink() or not slug_dir.is_dir():
                 blockers.append({
                     'code': 'corrupt_release_entry',
@@ -1171,6 +1190,8 @@ def plan_sources_and_releases_gc(
                 })
                 continue
             for rel_dir in sorted(slug_dir.iterdir(), key=lambda p: p.name):
+                if is_macos_finder_ds_store(rel_dir):
+                    continue
                 match = _RELEASE_DIR_RE.fullmatch(rel_dir.name)
                 if rel_dir.is_symlink() or not rel_dir.is_dir() or match is None:
                     blockers.append({
@@ -1184,9 +1205,9 @@ def plan_sources_and_releases_gc(
                 record_paths = []
                 try:
                     children = sorted(rel_dir.iterdir(), key=lambda p: p.name)
-                    if not children:
-                        raise ValueError('empty release directory')
                     for rec_file in children:
+                        if is_macos_finder_ds_store(rec_file):
+                            continue
                         if rec_file.is_symlink() or not rec_file.is_file() or not rec_file.name.endswith('.baseline.json'):
                             raise ValueError(f'unexpected entry in release dir: {rec_file.name}')
                         alias = rec_file.name[:-len('.baseline.json')]
@@ -1202,7 +1223,9 @@ def plan_sources_and_releases_gc(
                         record_paths.append(str(rec_file.resolve()))
                         alias_catalog_map.setdefault(alias, set()).add((doc['repo'], doc['catalog_path']))
                         release_sha_index[(doc['repo'].lower(), commit, alias)] = doc['catalog_sha256']
-                    mtime = _max_dir_mtime(rel_dir)
+                    if not records:
+                        raise ValueError('empty release directory')
+                    mtime = max(Path(rp).lstat().st_mtime for rp in record_paths)
                 except (OSError, ValueError, SchemaError) as exc:
                     blockers.append({
                         'code': 'corrupt_release_record',
@@ -1381,6 +1404,8 @@ def plan_sources_and_releases_gc(
         })
     elif sources_lexical.is_dir():
         for slug_dir in sorted(sources_lexical.iterdir(), key=lambda p: p.name):
+            if is_macos_finder_ds_store(slug_dir):
+                continue
             if slug_dir.is_symlink() or not slug_dir.is_dir():
                 warnings.append({
                     'code': 'unknown_sources_entry',
@@ -1389,6 +1414,8 @@ def plan_sources_and_releases_gc(
                 })
                 continue
             for entry in sorted(slug_dir.iterdir(), key=lambda p: p.name):
+                if is_macos_finder_ds_store(entry):
+                    continue
                 if entry.name.startswith('.fetch-'):
                     if entry.is_symlink() or not entry.is_dir():
                         warnings.append({

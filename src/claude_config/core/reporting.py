@@ -80,8 +80,9 @@ OWNER_LABELS = {'framework-install': '框架文件', 'resource-baseline': '资�
                 'prepared-source': '固定来源目录', 'release-record': '基线发布记录',
                 'gc:reports': '历史报告清理', 'gc:runs': '历史运行清理',
                 'gc:gc_trash': '残留事务垃圾清理',
-                'gc:sources': '源码缓存清理', 'gc:releases': '发布记录清理'}
-ACTION_LABELS.update({'compress': '无损压缩', 'resume_purge': '续删事务垃圾'})
+                'gc:sources': '源码缓存清理', 'gc:releases': '发布记录清理',
+                'gc:baselines': '孤立资源基线清理'}
+ACTION_LABELS.update({'compress': '无损压缩', 'resume_purge': '续删事务垃圾', 'delete_batch': '批量删除'})
 STATUS_LABELS = {'passed': '通过', 'blocked': '不通过', 'failed': '失败',
                  'not_verified': '未验证', 'skipped': '未检查', 'warning': '警告',
                  'applied': '已修改', 'unchanged': '无变化', 'planned': '待执行',
@@ -392,7 +393,7 @@ def build_report(raw, *, operation, preview_only=True, manager=None, context=Non
              'checked': [row['id'] for row in checks],
              'unverified': [row for row in checks if row['status'] in ('not_verified', 'skipped')],
              'note': '只检查本次选定配置与资源；未验证会话、账号或资源业务效果。'}
-    results = [{key: row[key] for key in ('path', 'owner', 'action', 'status', 'operation_id', 'kind', 'durability') if key in row}
+    results = [{key: row[key] for key in ('path', 'owner', 'action', 'status', 'operation_id', 'kind', 'durability', 'planned_count', 'deleted_count') if key in row}
                for row in report.get('results', [])]
     machine = manager.machine if manager else {}
     target = {'machine_id': machine.get('machine_id') or context.get('machine_id'), 'machine_file': context.get('machine_file'),
@@ -604,8 +605,12 @@ def outcome_lines(report):
                 lines = ['清理完成，当前无需删除或压缩项目。']
             else:
                 parts = []
-                if executed.get('deleted', 0):
-                    parts.append(f"删除 {executed['deleted']} 项")
+                deleted_baselines = executed.get('deleted_baselines', 0)
+                deleted_other = max(0, executed.get('deleted', 0) - deleted_baselines)
+                if deleted_other:
+                    parts.append(f"删除 {deleted_other} 项")
+                if deleted_baselines:
+                    parts.append(f"删除 {deleted_baselines} 个孤立资源基线文件")
                 if executed.get('compressed', 0):
                     parts.append(f"压缩 {executed['compressed']} 项")
                 if executed.get('resumed_purges', 0):
@@ -630,11 +635,16 @@ def outcome_lines(report):
         for row in report_results(report):
             if row['status'] in REQUIRED_RESULT_STATUSES or row in report['recovery']['remaining']:
                 label = '未恢复' if row in report['recovery']['remaining'] else STATUS_LABELS.get(row['status'], row['status'])
-                lines.append(label + '：' + row.get('path', row.get('operation_id', '原生操作')))
+                suffix = (
+                    f"（已删 {row['deleted_count']}/{row['planned_count']} 个）"
+                    if row.get('action') == 'delete_batch' and 'deleted_count' in row and 'planned_count' in row
+                    else ''
+                )
+                lines.append(label + '：' + row.get('path', row.get('operation_id', '原生操作')) + suffix)
             else:
                 owner = row.get('owner', '文件或原生操作')
                 label = '资源 ' + owner.partition(':')[2] if owner.startswith('resource:') else OWNER_LABELS.get(owner, owner)
-                grouped[label, row['status']] += 1
+                grouped[label, row['status']] += row.get('deleted_count', 1) if row.get('action') == 'delete_batch' else 1
         for (label, status), count in grouped.items():
             lines.append(f"{label}：{STATUS_LABELS.get(status, status)} {count} 项")
         if grouped:
@@ -741,6 +751,15 @@ def report_sections(report, *, compact=False):
                 gc_lines.append(f"  受保护源码：{dirty['relative_path']}（{dirty['reason']}）")
         elif src_ov.get('note'):
             gc_lines.append(f"源码缓存（sources）：{src_ov['note']}")
+        bl_ov = gc_info.get('baselines_overview') or {}
+        if bl_ov.get('checked'):
+            gc_lines.append(
+                f"资源基线（resource-baselines）：共 {bl_ov.get('total', 0)} 个 .bin"
+                f"（可达保留 {bl_ov.get('reachable', 0)}，计划批量删除孤立 {counts.get('delete_baselines', 0)} 个 / "
+                f"{format_bytes(bl_ov.get('orphan_bytes', 0))}，异常保护 {bl_ov.get('unknown_or_corrupt', 0)}）"
+            )
+        elif bl_ov.get('note'):
+            gc_lines.append(f"资源基线（resource-baselines）：{bl_ov['note']}")
         for tx in gc_info.get('trash_transactions', []):
             if tx.get('status') != 'completed' and tx.get('manifest_path'):
                 gc_lines.append(f"未完成事务清单：{tx['manifest_path']}（状态：{tx.get('status')}）")

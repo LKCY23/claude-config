@@ -56,7 +56,7 @@ def _build_parser():
     parser.add_argument('--keep-runs', type=int, default=DEFAULT_KEEP_RUNS,
                         help=f'每个 (target, scope) 保留最近 K 次终态 run（默认 {DEFAULT_KEEP_RUNS}）')
     parser.add_argument('--only', action='append', choices=VALID_ONLY_CATEGORIES,
-                        help='仅预览/清理指定类别（可重复：reports、runs、sources、trash）')
+                        help='仅预览/清理指定类别（可重复：reports、runs、sources、baselines、trash）')
     parser.add_argument('--include-unreferenced-sources', action='store_true',
                         help='启用完整可达性图分析，纳入不可达的 sources 与超窗 releases')
     parser.add_argument('--keep-releases', type=int, default=DEFAULT_KEEP_RELEASES,

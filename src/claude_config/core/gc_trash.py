@@ -11,6 +11,8 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 import shutil
+import stat
+import struct
 import uuid
 
 from .journal import current_owner, owner_status, validate_owner
@@ -28,6 +30,58 @@ _VALID_ENTRY_STATES = frozenset(('planned', 'moving', 'staged', 'deleting', 'del
 _VALID_TX_STATUSES = frozenset(('staging', 'purging', 'completed'))
 _MANIFEST_KEYS = ('schema_version', 'kind', 'tx_id', 'plan_id', 'created_at', 'owner', 'status', 'entries')
 _ENTRY_KEYS = ('category', 'original_path', 'relative_path', 'trash_name', 'logical_bytes', 'content_fingerprint', 'state')
+_DS_STORE_MAGIC = b'\x00\x00\x00\x01Bud1'
+_DS_STORE_MIN_BYTES = 36
+_DS_STORE_MAX_BYTES = 4 * 1024 * 1024
+
+
+def is_macos_finder_ds_store(path):
+    """Return True strictly for a regular, non-symlink macOS Finder .DS_Store (Bud1 allocator header).
+
+    Uses O_NOFOLLOW | O_NONBLOCK + fstat(fd) to prevent lstat->open symlink TOCTOU and FIFO blocking.
+    """
+    p = Path(path)
+    if p.name != '.DS_Store':
+        return False
+    flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
+    try:
+        fd = os.open(p, flags)
+    except OSError:
+        return False
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return False
+        if st.st_size < _DS_STORE_MIN_BYTES or st.st_size > _DS_STORE_MAX_BYTES:
+            return False
+        header = os.read(fd, 20)
+    except OSError:
+        return False
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+    if len(header) != 20 or header[:8] != _DS_STORE_MAGIC:
+        return False
+    offset1, alloc_size, offset2 = struct.unpack('>III', header[8:20])
+    if offset1 != offset2 or offset1 < 32 or alloc_size < 16:
+        return False
+    if 4 + offset1 + alloc_size > st.st_size:
+        return False
+    return True
+
+
+def _unlink_finder_ds_store(path):
+    """Re-verify strict Bud1 Finder .DS_Store immediately before unlinking; return True if removed or absent."""
+    p = Path(path)
+    if p.name != '.DS_Store' or not is_macos_finder_ds_store(p):
+        return False
+    try:
+        p.unlink()
+    except FileNotFoundError:
+        return True
+    return True
 
 
 def _file_sha256(path):
@@ -362,6 +416,8 @@ def inspect_trash_transactions(state_root):
         return {'resumable': resumable, 'snapshots': snapshots, 'warnings': warnings, 'blockers': blockers}
 
     for tx_dir in tx_entries:
+        if is_macos_finder_ds_store(tx_dir):
+            continue
         if tx_dir.is_symlink() or not tx_dir.is_dir() or not _TX_ID_RE.fullmatch(tx_dir.name):
             snapshots.append({'tx_id': tx_dir.name, 'state': 'unknown'})
             warnings.append({
@@ -414,7 +470,10 @@ def inspect_trash_transactions(state_root):
                 'reason': f'无法读取 GC 事务目录 .gc-trash/{tx_dir.name}（{exc}），已阻断 runs 与 trash 清理。',
             })
             continue
-        unexpected = [p.name for p in children if p.name not in expected_children]
+        unexpected = [
+            p.name for p in children
+            if p.name not in expected_children and not is_macos_finder_ds_store(p)
+        ]
         if unexpected:
             snapshots.append({'tx_id': tx_dir.name, 'manifest_sha256': manifest_sha, 'state': 'conflict_unexpected_files'})
             warnings.append({
@@ -654,7 +713,8 @@ class TrashTransaction:
                 on_synced(entry)
         if all(e['state'] == 'deleted' for e in self.manifest['entries']):
             leftover = [p for p in self.tx_dir.iterdir() if p.name != 'manifest.json']
-            if not leftover:
+            non_ds = [p for p in leftover if not is_macos_finder_ds_store(p)]
+            if not non_ds and all(_unlink_finder_ds_store(ds_file) for ds_file in leftover):
                 self.manifest['status'] = 'completed'
                 self.manifest_path.unlink()
                 self.tx_dir.rmdir()
@@ -741,7 +801,8 @@ def resume_trash_transaction(
 
     # Remove transaction dir once no staged/deleting/partial trash remains
     leftover = [p for p in tx_dir.iterdir() if p.name != 'manifest.json']
-    if not leftover:
+    non_ds = [p for p in leftover if not is_macos_finder_ds_store(p)]
+    if not non_ds and all(_unlink_finder_ds_store(ds_file) for ds_file in leftover):
         manifest_path.unlink()
         tx_dir.rmdir()
         sync_directory(trash_root)

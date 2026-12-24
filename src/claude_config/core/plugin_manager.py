@@ -568,6 +568,17 @@ class PluginManager:
         parent = probe_op.cache_parent(before)
         current_cache = directory_fingerprint(parent)
         retained = set(before.get('retained_versions', []))
+        allowed_history_dirs = {cache_version('claude-code', pin) for pin in before['history']}
+        if parent.exists():
+            for child in sorted(parent.iterdir()):
+                if child.name in ('__pycache__', '.DS_Store', '.in_use'):
+                    continue
+                require(child.is_dir() and not child.is_symlink(),
+                        'Native plugin cache contains unexpected non-directory or symlink entry')
+                require(child.name not in retained,
+                        'Unowned historical images remain; review native cache cleanup before removing this plugin')
+                require(child.name in allowed_history_dirs,
+                        'Native plugin cache contains unknown version directory: ' + child.name)
         versions = {name.split('/')[0] for name in current_cache['entries']}
         require(not versions.intersection(retained),
                 'Unowned historical images remain; review native cache cleanup before removing this plugin')
@@ -652,7 +663,7 @@ class PluginManager:
         require(not other_files.intersection(record.get('files', {})), 'Another managed resource shares plugin files')
         packages_root = (expected_market_root / 'packages' / plugin_name).resolve()
         directories = set()
-        if packages_root.exists():
+        if packages_root.exists() or packages_root.is_symlink():
             pkg_world = directory_fingerprint(packages_root)
             require(all('sha256' in info for info in pkg_world['entries'].values()),
                     'Prepared plugin package directory contains symlinks')
@@ -710,7 +721,7 @@ class PluginManager:
             native_operations.append(remove_op)
 
         def guard():
-            if packages_root.exists():
+            if packages_root.exists() or packages_root.is_symlink():
                 world_now = directory_fingerprint(packages_root)
                 unexpected = [rel for rel in world_now['entries'] if str(packages_root / rel) not in record['files']]
                 require(not unexpected, 'Unknown files appeared in prepared plugin package directory after removal was planned')

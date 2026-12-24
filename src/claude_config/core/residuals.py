@@ -90,7 +90,15 @@ def _read_config_checked(path, parser, residues, label):
         return None
     try:
         raw, _ = snapshot_read(path)
-        return parser(raw)
+        parsed = parser(raw)
+        if not isinstance(parsed, dict):
+            residues.append({
+                'code': 'native_config_unreadable',
+                'path': str(path),
+                'reason': f'{label} 根节点不是对象，已按 Fail-Closed 阻断',
+            })
+            return None
+        return parsed
     except (OSError, ValueError, SchemaError) as exc:
         residues.append({
             'code': 'native_config_unreadable',
@@ -98,6 +106,34 @@ def _read_config_checked(path, parser, residues, label):
             'reason': f'{label}无法解析，已按 Fail-Closed 阻断：{exc}',
         })
         return None
+
+
+def _expect_mapping(parent, key, path, residues, label):
+    if key not in parent or parent[key] is None:
+        return {}
+    val = parent[key]
+    if not isinstance(val, dict):
+        residues.append({
+            'code': 'native_config_unreadable',
+            'path': str(path),
+            'reason': f'{label} 中的 {key} 不是对象，已按 Fail-Closed 阻断',
+        })
+        return None
+    return val
+
+
+def _expect_list(parent, key, path, residues, label):
+    if key not in parent or parent[key] is None:
+        return []
+    val = parent[key]
+    if not isinstance(val, list):
+        residues.append({
+            'code': 'native_config_unreadable',
+            'path': str(path),
+            'reason': f'{label} 中的 {key} 不是列表，已按 Fail-Closed 阻断',
+        })
+        return None
+    return val
 
 
 def _recommended_action(agent, ref, record, residues, selected):
@@ -202,50 +238,82 @@ def inspect_residual(manager, state, profile, ref, *, all_baseline_shas=None):
                 _check_path_absent(packages_dir, 'native_plugin_packages_exists', '受管插件 packages 目录仍存在于磁盘', residues)
         manifest_path = pl.get('manifest')
         if manifest_path:
-            manifest_doc = _read_config_checked(manifest_path, parse_json, residues, 'marketplace.json')
-            if isinstance(manifest_doc, dict):
-                plugins_list = manifest_doc.get('plugins', [])
-                if not isinstance(plugins_list, list):
-                    residues.append({
-                        'code': 'marketplace_manifest_unreadable',
-                        'path': str(manifest_path),
-                        'reason': 'marketplace.json 结构异常，已按 Fail-Closed 阻断',
-                    })
-                elif any(isinstance(e, dict) and e.get('name') == plugin_name for e in plugins_list):
-                    residues.append({
-                        'code': 'marketplace_manifest_entry_exists',
-                        'path': str(manifest_path),
-                        'reason': f'marketplace.json 中仍包含插件条目 {plugin_name}',
-                    })
-                elif has_siblings:
-                    try:
-                        _, actual_manifest_fp = snapshot_read(Path(manifest_path))
+            if not has_siblings:
+                _check_path_absent(manifest_path, 'marketplace_manifest_exists', '独占 marketplace.json 仍存在于磁盘', residues)
+            else:
+                try:
+                    os.lstat(Path(manifest_path))
+                except OSError as exc:
+                    if exc.errno in (errno.ENOENT, errno.ENOTDIR):
                         for other, row in resources.items():
                             sib_pl = row.get('native', {}).get('plugin') if other != ref else None
-                            if sib_pl and sib_pl.get('marketplace') == market and sib_pl.get('manifest_snapshot') != actual_manifest_fp:
+                            if sib_pl and sib_pl.get('marketplace') == market and sib_pl.get('manifest_snapshot') != {'exists': False}:
                                 residues.append({
                                     'code': 'sibling_manifest_snapshot_mismatch',
                                     'path': str(manifest_path),
-                                    'reason': f'同 marketplace 的其他受管插件 {other} 的 manifest_snapshot 与当前 marketplace.json 不一致',
+                                    'reason': f'共享 marketplace.json 已缺失，但同 marketplace 的其他受管插件 {other} 仍依赖该清单',
                                 })
                                 break
-                    except OSError as exc:
+                    else:
                         residues.append({
                             'code': 'marketplace_manifest_unreadable',
                             'path': str(manifest_path),
-                            'reason': f'无法校验 marketplace.json 指纹：{exc}',
+                            'reason': f'无法检查 marketplace.json：{exc.strerror or exc}',
                         })
+                else:
+                    manifest_doc = _read_config_checked(manifest_path, parse_json, residues, 'marketplace.json')
+                    if isinstance(manifest_doc, dict):
+                        plugins_list = _expect_list(manifest_doc, 'plugins', manifest_path, residues, 'marketplace.json')
+                        if plugins_list is not None:
+                            if any(not isinstance(e, dict) for e in plugins_list):
+                                residues.append({
+                                    'code': 'marketplace_manifest_unreadable',
+                                    'path': str(manifest_path),
+                                    'reason': 'marketplace.json plugins 包含非对象条目，已按 Fail-Closed 阻断',
+                                })
+                            elif any(e.get('name') == plugin_name for e in plugins_list):
+                                residues.append({
+                                    'code': 'marketplace_manifest_entry_exists',
+                                    'path': str(manifest_path),
+                                    'reason': f'marketplace.json 中仍包含插件条目 {plugin_name}',
+                                })
+                            else:
+                                try:
+                                    _, actual_manifest_fp = snapshot_read(Path(manifest_path))
+                                    for other, row in resources.items():
+                                        sib_pl = row.get('native', {}).get('plugin') if other != ref else None
+                                        if sib_pl and sib_pl.get('marketplace') == market and sib_pl.get('manifest_snapshot') != actual_manifest_fp:
+                                            residues.append({
+                                                'code': 'sibling_manifest_snapshot_mismatch',
+                                                'path': str(manifest_path),
+                                                'reason': f'同 marketplace 的其他受管插件 {other} 的 manifest_snapshot 与当前 marketplace.json 不一致',
+                                            })
+                                            break
+                                except OSError as exc:
+                                    residues.append({
+                                        'code': 'marketplace_manifest_unreadable',
+                                        'path': str(manifest_path),
+                                        'reason': f'无法校验 marketplace.json 指纹：{exc}',
+                                    })
         if manager.agent == 'claude-code':
             inst_path = manager.native_path.parent / 'plugins/installed_plugins.json'
             inst_doc = _read_config_checked(inst_path, parse_json, residues, 'installed_plugins.json')
             if isinstance(inst_doc, dict):
-                rows = (inst_doc.get('plugins') or {}).get(selector)
-                if isinstance(rows, list) and rows:
-                    residues.append({
-                        'code': 'native_plugin_installed',
-                        'path': str(inst_path),
-                        'reason': f'installed_plugins.json 中仍存在插件 {selector} 的安装记录',
-                    })
+                plugins_map = _expect_mapping(inst_doc, 'plugins', inst_path, residues, 'installed_plugins.json')
+                if plugins_map is not None and selector in plugins_map:
+                    rows = plugins_map[selector]
+                    if not isinstance(rows, list) or any(not isinstance(r, dict) for r in rows):
+                        residues.append({
+                            'code': 'native_config_unreadable',
+                            'path': str(inst_path),
+                            'reason': f'installed_plugins.json 中 {selector} 结构异常，已按 Fail-Closed 阻断',
+                        })
+                    elif rows:
+                        residues.append({
+                            'code': 'native_plugin_installed',
+                            'path': str(inst_path),
+                            'reason': f'installed_plugins.json 中仍存在插件 {selector} 的安装记录',
+                        })
             known_path = manager.native_path.parent / 'plugins/known_marketplaces.json'
             known_doc = _read_config_checked(known_path, parse_json, residues, 'known_marketplaces.json')
             if isinstance(known_doc, dict) and not has_siblings and market in known_doc:
@@ -256,13 +324,15 @@ def inspect_residual(manager, state, profile, ref, *, all_baseline_shas=None):
                 })
             cfg = _read_config_checked(manager.native_path, lambda b: parse_native('claude-code', b), residues, 'settings.json')
             if isinstance(cfg, dict):
-                if selector in (cfg.get('enabledPlugins') or {}):
+                enabled_map = _expect_mapping(cfg, 'enabledPlugins', manager.native_path, residues, 'settings.json')
+                if enabled_map is not None and selector in enabled_map:
                     residues.append({
                         'code': 'native_config_entry_exists',
                         'path': str(manager.native_path),
                         'reason': f'settings.json enabledPlugins 中仍存在 {selector}',
                     })
-                if not has_siblings and market in (cfg.get('extraKnownMarketplaces') or {}):
+                extra_map = _expect_mapping(cfg, 'extraKnownMarketplaces', manager.native_path, residues, 'settings.json')
+                if extra_map is not None and not has_siblings and market in extra_map:
                     residues.append({
                         'code': 'native_config_entry_exists',
                         'path': str(manager.native_path),
@@ -271,13 +341,15 @@ def inspect_residual(manager, state, profile, ref, *, all_baseline_shas=None):
         elif manager.agent == 'codex':
             cfg = _read_config_checked(manager.native_path, lambda b: parse_native('codex', b), residues, 'config.toml')
             if isinstance(cfg, dict):
-                if selector in (cfg.get('plugins') or {}):
+                plugins_map = _expect_mapping(cfg, 'plugins', manager.native_path, residues, 'config.toml')
+                if plugins_map is not None and selector in plugins_map:
                     residues.append({
                         'code': 'native_config_entry_exists',
                         'path': str(manager.native_path),
                         'reason': f'config.toml plugins 中仍存在 {selector}',
                     })
-                if not has_siblings and market in (cfg.get('marketplaces') or {}):
+                markets_map = _expect_mapping(cfg, 'marketplaces', manager.native_path, residues, 'config.toml')
+                if markets_map is not None and not has_siblings and market in markets_map:
                     residues.append({
                         'code': 'native_config_entry_exists',
                         'path': str(manager.native_path),
@@ -290,12 +362,14 @@ def inspect_residual(manager, state, profile, ref, *, all_baseline_shas=None):
         if ag.get('root'):
             _check_path_absent(ag['root'], 'native_root_exists', 'Antigravity 插件目录仍存在', residues)
         cfg = _read_config_checked(manager.native_path, lambda b: parse_native('antigravity', b), residues, 'config.json')
-        if isinstance(cfg, dict) and ag.get('dir') in (cfg.get('plugins') or {}):
-            residues.append({
-                'code': 'native_config_entry_exists',
-                'path': str(manager.native_path),
-                'reason': f"config.json plugins 中仍存在 {ag.get('dir')}",
-            })
+        if isinstance(cfg, dict):
+            plugins_map = _expect_mapping(cfg, 'plugins', manager.native_path, residues, 'config.json')
+            if plugins_map is not None and ag.get('dir') in plugins_map:
+                residues.append({
+                    'code': 'native_config_entry_exists',
+                    'path': str(manager.native_path),
+                    'reason': f"config.json plugins 中仍存在 {ag.get('dir')}",
+                })
 
     # 6. Native MCP / Hook registration
     if 'registration' in native and isinstance(native['registration'], dict):
@@ -311,7 +385,8 @@ def inspect_residual(manager, state, profile, ref, *, all_baseline_shas=None):
         if isinstance(reg_doc, dict):
             if reg.get('kind') == 'mcp':
                 key = 'mcp_servers' if manager.agent == 'codex' else 'mcpServers'
-                if reg.get('name') in (reg_doc.get(key) or {}):
+                servers_map = _expect_mapping(reg_doc, key, reg_path, residues, reg_path.name)
+                if servers_map is not None and reg.get('name') in servers_map:
                     residues.append({
                         'code': 'native_registration_exists',
                         'path': str(reg_path),
@@ -326,15 +401,26 @@ def inspect_residual(manager, state, profile, ref, *, all_baseline_shas=None):
                             'reason': f"{reg_path.name} 中仍存在 Hook 注册 {reg['name']}",
                         })
                 else:
-                    hooks_map = reg_doc.get('hooks') or {}
-                    for group in reg.get('groups', []):
-                        rows = hooks_map.get(group.get('event'), [])
-                        if isinstance(rows, list) and any(fingerprint(row) == group.get('sha256') for row in rows):
-                            residues.append({
-                                'code': 'native_registration_exists',
-                                'path': str(reg_path),
-                                'reason': f"{reg_path.name} hooks.{group.get('event')} 中仍存在受管 Hook 条目",
-                            })
+                    hooks_map = _expect_mapping(reg_doc, 'hooks', reg_path, residues, reg_path.name)
+                    if hooks_map is not None:
+                        for group in reg.get('groups', []):
+                            ev = group.get('event')
+                            if ev not in hooks_map or hooks_map[ev] is None:
+                                continue
+                            rows = hooks_map[ev]
+                            if not isinstance(rows, list):
+                                residues.append({
+                                    'code': 'native_config_unreadable',
+                                    'path': str(reg_path),
+                                    'reason': f"{reg_path.name} hooks.{ev} 不是列表，已按 Fail-Closed 阻断",
+                                })
+                                continue
+                            if any(fingerprint(row) == group.get('sha256') for row in rows):
+                                residues.append({
+                                    'code': 'native_registration_exists',
+                                    'path': str(reg_path),
+                                    'reason': f"{reg_path.name} hooks.{ev} 中仍存在受管 Hook 条目",
+                                })
 
     # 7. Skill control override
     if 'skill_control' in native and isinstance(native['skill_control'], dict):
@@ -342,21 +428,53 @@ def inspect_residual(manager, state, profile, ref, *, all_baseline_shas=None):
         cfg = _read_config_checked(manager.native_path, lambda b: parse_native(manager.agent, b), residues, manager.native_path.name)
         if isinstance(cfg, dict):
             if manager.agent == 'claude-code':
-                if ctrl.get('name') in (cfg.get('skillOverrides') or {}):
+                overrides = _expect_mapping(cfg, 'skillOverrides', manager.native_path, residues, 'settings.json')
+                if overrides is not None and ctrl.get('name') in overrides:
                     residues.append({
                         'code': 'native_config_entry_exists',
                         'path': str(manager.native_path),
                         'reason': f"settings.json skillOverrides 中仍存在 {ctrl.get('name')}",
                     })
+                plugin_sel = ctrl.get('plugin_selector')
+                if plugin_sel:
+                    enabled_map = _expect_mapping(cfg, 'enabledPlugins', manager.native_path, residues, 'settings.json')
+                    if enabled_map is not None and plugin_sel in enabled_map:
+                        residues.append({
+                            'code': 'native_config_entry_exists',
+                            'path': str(manager.native_path),
+                            'reason': f'settings.json enabledPlugins 中仍存在技能插件控制项 {plugin_sel}',
+                        })
             elif manager.agent == 'codex':
-                rows = (cfg.get('skills') or {}).get('config', [])
-                entry_path = (ctrl.get('entry') or {}).get('path')
-                if entry_path and isinstance(rows, list) and any(isinstance(r, dict) and r.get('path') == entry_path for r in rows):
-                    residues.append({
-                        'code': 'native_config_entry_exists',
-                        'path': str(manager.native_path),
-                        'reason': f'config.toml skills.config 中仍存在 {entry_path}',
-                    })
+                skills_map = _expect_mapping(cfg, 'skills', manager.native_path, residues, 'config.toml')
+                if skills_map is not None:
+                    rows = _expect_list(skills_map, 'config', manager.native_path, residues, 'config.toml skills')
+                    entry_path = (ctrl.get('entry') or {}).get('path')
+                    resolved_entry = Path(entry_path).resolve() if isinstance(entry_path, str) and entry_path else None
+                    identity = native.get('identity')
+                    if rows is not None:
+                        for r in rows:
+                            if not isinstance(r, dict):
+                                residues.append({
+                                    'code': 'native_config_unreadable',
+                                    'path': str(manager.native_path),
+                                    'reason': 'config.toml skills.config 包含非对象条目，已按 Fail-Closed 阻断',
+                                })
+                                break
+                            r_path = r.get('path')
+                            path_match = False
+                            if resolved_entry is not None and isinstance(r_path, str) and r_path:
+                                try:
+                                    path_match = Path(r_path).resolve() == resolved_entry
+                                except OSError:
+                                    path_match = r_path == entry_path
+                            name_match = bool(identity) and r.get('name') == identity
+                            if path_match or name_match:
+                                residues.append({
+                                    'code': 'native_config_entry_exists',
+                                    'path': str(manager.native_path),
+                                    'reason': f"config.toml skills.config 中仍存在 {r_path or r.get('name')}",
+                                })
+                                break
 
     # 8. Instruction managed block
     gb = native.get('global_block')
@@ -422,6 +540,7 @@ def inspect_residual(manager, state, profile, ref, *, all_baseline_shas=None):
         'resource_selected_in_profile': 0,
         'binding_references_resource': 0,
         'native_plugin_installed': 1,
+        'marketplace_manifest_exists': 2,
         'marketplace_manifest_entry_exists': 2,
         'native_marketplace_registered': 3,
         'native_registration_exists': 3,

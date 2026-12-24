@@ -481,8 +481,11 @@ class PluginOperation:
                             continue
                         matching = [pin for pin in desired['history'] if cache_version(self.agent, pin) == version]
                         require(len(matching) == 1, 'Removal cannot delete an unknown plugin version directory')
-                        require(image_fingerprint(version_root) == desired['history'][matching[0]]['image'],
-                                'Managed plugin cache image changed during removal')
+                        sub_fp = directory_fingerprint(version_root)
+                        non_orphan = {k: v for k, v in sub_fp['entries'].items() if '.orphaned_at' not in Path(k).parts}
+                        if non_orphan:
+                            require(image_fingerprint(version_root, value=sub_fp) == desired['history'][matching[0]]['image'],
+                                    'Managed plugin cache image changed during removal')
                         require(not image_in_use(version_root), 'Plugin cache image is in use during removal')
                         shutil.rmtree(version_root)
                     if not any(parent.iterdir()):
@@ -596,7 +599,11 @@ class PluginOperation:
 
     def accept_effects(self, row, removed_backups=(), *, user_document=None):
         selectors = [item['desired']['selector'] for item in self.plugins]
-        markets = sorted({item['desired']['marketplace'] for item in self.plugins})
+        markets = sorted({
+            item['desired']['marketplace']
+            for item in self.plugins
+            if self.mode != 'remove' or item.get('remove_marketplace')
+        })
         before = parse_native(self.agent, self._before(row, self.config))
         after = parse_native(self.agent, snapshot_read(self.config)[0])
         claims = [('enabledPlugins', selector) for selector in selectors] + [('extraKnownMarketplaces', name) for name in markets] if self.agent == 'claude-code' else [('plugins', selector) for selector in selectors] + [('marketplaces', name) for name in markets]
@@ -756,6 +763,30 @@ class PluginOperation:
                             self.install({**previous, 'version': version}, work)
                         if self.native(previous)['enabled'] != previous['enabled']:
                             self.enable(previous, work)
+                    elif self.mode == 'remove':
+                        parent = self.cache_parent(desired)
+                        parent_before = row['before']['directories'][str(parent)]
+                        versions_before = {name.split('/')[0] for name in parent_before['entries']}
+                        if parent_before['exists'] and not parent.exists():
+                            parent.mkdir(parents=True, exist_ok=True)
+                        for version in sorted(versions_before):
+                            version_root = parent / version
+                            if version_root.exists():
+                                continue
+                            matching = [pin for pin in desired['history'] if cache_version(self.agent, pin) == version]
+                            require(len(matching) == 1, 'Recovery cannot reconstruct an unknown orphaned plugin version directory')
+                            prefix = version + '/'
+                            non_orphan = [
+                                name for name in parent_before['entries']
+                                if name.startswith(prefix) and name != prefix + '.orphaned_at'
+                            ]
+                            if not non_orphan:
+                                version_root.mkdir(parents=True, exist_ok=True)
+                            else:
+                                historical = desired['history'][matching[0]]
+                                require(image_fingerprint(historical['source']) == historical['image'],
+                                        'Historical plugin source changed')
+                                shutil.copytree(historical['source'], version_root)
             finally:
                 for path, (content, mode) in manifests.items():
                     atomic_write(path, content, mode)

@@ -104,7 +104,7 @@ def main(argv=None):
         parser.add_argument('--machine', type=Path, default=Path.home() / '.claude-config-tool/machine.yaml')
         execution = parser.add_mutually_exclusive_group()
         execution.add_argument('--dry-run', action='store_true')
-        execution.add_argument('--write', action='store_true', help='Execute the verified forget plan')
+        execution.add_argument('--write', action='store_true', help='Execute a reviewed forget plan (requires --expect-plan-id)')
         parser.add_argument('--expect-plan-id', '--plan-id', dest='expect_plan_id',
                             help='Require a reviewed plan ID (full or 8+ char prefix)')
         parser.add_argument('--format', choices=('auto', 'text', 'tui', 'json'), default='auto')
@@ -118,6 +118,8 @@ def main(argv=None):
             raise UsageError('residuals list takes no resource reference and is strictly read-only')
         if not is_list and not args.ref:
             raise UsageError('residuals forget requires a resource reference (name@catalog)')
+        if not is_list and args.write and not args.expect_plan_id:
+            raise UsageError('residuals forget --write requires --expect-plan-id <plan_id> from a preview run')
         manager = ProfileManager(args.machine, args.agent)
         if is_list:
             report = list_residuals(manager)

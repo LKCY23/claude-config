@@ -17,7 +17,9 @@ from claude_config.core.gc_plan import build_gc_plan
 from claude_config.core.native_plugins import PluginOperation
 from claude_config.core.plugin_manager import PluginManager
 from claude_config.core.recovery import rollback_plan
+from claude_config.core.registrations import claude_user_config
 from claude_config.core.residuals import forget_residual_plan, list_residuals
+from claude_config.core.run_reconciliation import reconcile_plan
 from claude_config.core.schema import SchemaError
 from claude_config.core.transaction import atomic_write
 from claude_config.plugin import main as plugin_main
@@ -332,6 +334,118 @@ class StageBClaudePluginRemoveTests(ResourceFixture):
             self.service().plan('remove', 'tiny')
         manifest_path.write_bytes(orig_manifest)
 
+        # 4. Empty unknown subdirectory under plugins/cache/<mkt>/<plugin>/ (P2-2 regression!)
+        rogue_dir = self.native / 'plugins/cache' / receipt['marketplace'] / 'tiny/rogue'
+        rogue_dir.mkdir(parents=True)
+        with self.assertRaisesRegex(SchemaError, 'unknown version directory'):
+            self.service().plan('remove', 'tiny')
+        rogue_dir.rmdir()
+
+    def test_remove_shared_marketplace_rejects_accidental_marketplace_deletion(self):
+        # P0-2 regression: if native uninstall accidentally deletes a SHARED marketplace, accept_effects rejects & unwinds!
+        self.add('beta', 'plugin', {
+            '.claude-plugin/plugin.json': json.dumps({'name': 'beta', 'version': '1.0.0'}),
+            'beta.txt': 'b',
+        }, '.claude-plugin/plugin.json')
+        self.save()
+        self.manager().plan().apply(self.state)
+        receipt = self.managed()['resources']['tiny@test']['native']['plugin']
+        known_path = self.native / 'plugins/known_marketplaces.json'
+        before_known = known_path.read_bytes()
+
+        def buggy_cli(op, args, work):
+            self.installer(op, args, work)
+            if args[:2] == ['plugin', 'uninstall']:
+                known_path.write_text('{}')
+
+        plan = self.service().plan('remove', 'tiny')
+        with patch.object(PluginOperation, '_call', buggy_cli):
+            with self.assertRaises(SchemaError):
+                plan.apply(self.state)
+        # Must reject the unowned shared-marketplace mutation (recovery_conflict), never proceed to delete files or managed state!
+        self.assertEqual(plan.report['results'][0]['status'], 'recovery_conflict')
+        self.assertIn('tiny@test', self.managed()['resources'])
+        self.assertTrue(Path(receipt['manifest']).exists())
+
+    def test_remove_orphaned_cache_without_inventory_rolls_back_cleanly(self):
+        # P0-3 regression: active=False plugin already absent from installed_plugins.json but with owned cache dir + .orphaned_at
+        self.install('tiny')
+        receipt = self.managed()['resources']['tiny@test']['native']['plugin']
+        self.profile = yaml.safe_load(self.profile_path.read_text())
+        self.profile['resources']['plugins'].pop('tiny@test')
+        self.save_profile()
+        self.manager().plan().apply(self.state)
+
+        inst_path = self.native / 'plugins/installed_plugins.json'
+        inst = json.loads(inst_path.read_text())
+        inst['plugins'].pop(receipt['selector'], None)
+        inst_path.write_text(json.dumps(inst))
+        orphan_marker = self.native / 'plugins/cache' / receipt['marketplace'] / 'tiny/1.0.0/.orphaned_at'
+        orphan_marker.write_text('2026-12-24T00:00:00Z')
+        before_state = self.manager().state_path.read_bytes()
+
+        res = self.service().plan('remove', 'tiny').apply(self.state)
+        run_id = Path(res['recovery']).parent.name
+        self.assertFalse(orphan_marker.exists())
+
+        rb = rollback_plan(self.manager(), run_id)
+        self.assertTrue(rb.report['ready'], rb.report['blockers'])
+        rb.apply(self.state)
+        self.assertEqual(self.manager().state_path.read_bytes(), before_state)
+        self.assertTrue(orphan_marker.exists())
+        self.assertEqual(orphan_marker.read_text(), '2026-12-24T00:00:00Z')
+
+    def test_remove_preserve_native_metadata_and_reconcile_run(self):
+        # P1-4 regression: preserve_native_metadata_after on remove run + reconcile_plan on failed remove run
+        user_cfg = claude_user_config(self.manager().entry['binding'])
+        user_cfg.parent.mkdir(parents=True, exist_ok=True)
+        user_cfg.write_text(json.dumps({'firstStartTime': '2026-12-24T00:00:00Z'}))
+        self.install('tiny')
+        res = self.service().plan('remove', 'tiny').apply(self.state)
+        remove_run = Path(res['recovery']).parent.name
+        after_evidence = self.root / 'after-claude.json'
+        after_evidence.write_bytes(user_cfg.read_bytes())
+        # Simulate unrelated user-config startup mutation after remove
+        user_doc = json.loads(after_evidence.read_text()) if after_evidence.read_bytes() else {}
+        user_doc['firstStartTime'] = '2026-12-24T12:00:00Z'
+        user_cfg.write_text(json.dumps(user_doc))
+
+        rb = rollback_plan(self.manager(), remove_run, preserve_native_metadata_after=after_evidence)
+        self.assertTrue(rb.report['ready'], rb.report['blockers'])
+        rb.apply(self.state)
+        self.assertIn('tiny@test', self.managed()['resources'])
+
+        # Test reconcile_plan on a failed remove run superseded by a later verified apply
+        failed_plan = self.service().plan('remove', 'tiny')
+        def break_restore_too(op, args, work):
+            if args[:2] == ['plugin', 'uninstall']:
+                self.installer(op, args, work)
+                raise RuntimeError('transient native error')
+            if args[:2] in (['plugin', 'marketplace'], ['plugin', 'install']):
+                raise RuntimeError('restore transiently blocked')
+            self.installer(op, args, work)
+        with patch.object(PluginOperation, '_call', break_restore_too):
+            with self.assertRaises(RuntimeError):
+                failed_plan.apply(self.state)
+        failed_run = Path(failed_plan.report['recovery']).parent.name
+        # Re-establish tiny natively and simulate a later verified apply so reconcile_plan can verify it
+        self.profile = yaml.safe_load(self.profile_path.read_text())
+        self.profile['settings']['language'] = 'zh-CN'
+        self.save_profile()
+        receipt = self.managed()['resources']['tiny@test']['native']['plugin']
+        reinstall_op = self.service().operation('tiny@test', receipt)
+        self.installer(reinstall_op, ['plugin', 'marketplace', 'add', receipt['market_root']], self.root)
+        self.installer(reinstall_op, ['plugin', 'install', receipt['selector'], '--scope', 'user', '--json'], self.root)
+        # Mark the failed journal temporarily ignored only for applying the later verified run in this fixture,
+        # or write a verified later applied run via FilePlan bypassing unfinished check for test setup
+        later_plan = self.manager().plan()
+        self.assertTrue(later_plan.report['ready'], later_plan.report['blockers'])
+        with patch('claude_config.core.transaction.unfinished', return_value=[]), \
+                patch('claude_config.core.transaction.registered_pending', return_value=[]):
+            later_plan.apply(self.state)
+        rec_plan = reconcile_plan(self.manager(), failed_run)
+        self.assertTrue(rec_plan.report['ready'], rec_plan.report['blockers'])
+
     def test_remove_cli_preview_and_write_and_no_abbrev(self):
         self.install('tiny')
         with patch('claude_config.plugin.ProfileManager', side_effect=lambda *a: self.manager()):
@@ -400,7 +514,7 @@ class StageBResidualsTests(ResourceFixture):
         self.assertFalse(row['clean_to_forget'])
         codes = {r['code'] for r in row['residues']}
         self.assertIn('native_plugin_installed', codes)
-        self.assertIn('marketplace_manifest_entry_exists', codes)
+        self.assertIn('marketplace_manifest_exists', codes)
         self.assertIn('recorded_file_exists', codes)
         self.assertIn('plugin remove tiny@test --agent claude-code', row['recommended_action'])
 
@@ -558,6 +672,154 @@ class StageBResidualsTests(ResourceFixture):
             applied = json.loads(out.getvalue())
             self.assertFalse(applied['preview_only'])
             self.assertNotIn('guide@test', self.managed()['resources'])
+
+    def test_residuals_forget_requires_expect_plan_id_on_write(self):
+        # P1-3 regression: residuals forget --write without --expect-plan-id must fail!
+        self.add('guide', 'instruction', {'CLAUDE.md': 'Rule body.\n'}, 'CLAUDE.md')
+        self.save()
+        self.manager().plan().apply(self.state)
+        self.profile = yaml.safe_load(self.profile_path.read_text())
+        self.profile['resources']['instructions'].pop('guide@test')
+        self.save_profile()
+        self.manager().plan().apply(self.state)
+        rec = self.managed()['resources']['guide@test']
+        shutil.rmtree(Path(rec['cache']))
+        (self.native / 'CLAUDE.md').unlink()
+        with patch('claude_config.residuals_cmd.ProfileManager', side_effect=lambda *a: self.manager()):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                code = residuals_main(['forget', 'guide@test', '--agent', 'claude-code', '--write', '--format', 'json'])
+            self.assertNotEqual(code, 0)
+            self.assertIn('guide@test', self.managed()['resources'])
+
+    def test_residuals_forget_blocks_empty_exclusive_marketplace_and_missing_shared_marketplace(self):
+        # P0-1 regression: exclusive empty marketplace.json & missing shared marketplace.json both block!
+        self.add('tiny', 'plugin', {
+            '.claude-plugin/plugin.json': json.dumps({'name': 'tiny', 'version': '1.0.0'}),
+            'body.txt': 'one',
+        }, '.claude-plugin/plugin.json')
+        self.save()
+        self.manager().plan().apply(self.state)
+        self.profile = yaml.safe_load(self.profile_path.read_text())
+        self.profile['resources']['plugins'].pop('tiny@test')
+        self.save_profile()
+        self.manager().plan().apply(self.state)
+
+        receipt = self.managed()['resources']['tiny@test']['native']['plugin']
+        shutil.rmtree(Path(receipt['market_root']) / 'packages/tiny')
+        shutil.rmtree(self.native / 'plugins/cache' / receipt['marketplace'] / 'tiny')
+        for name, fn in (
+            ('plugins/installed_plugins.json', lambda d: d['plugins'].pop(receipt['selector'], None)),
+            ('plugins/known_marketplaces.json', lambda d: d.pop(receipt['marketplace'], None)),
+        ):
+            p = self.native / name
+            d = json.loads(p.read_text())
+            fn(d)
+            p.write_text(json.dumps(d))
+        settings = json.loads(self.manager().native_path.read_text())
+        settings.get('enabledPlugins', {}).pop(receipt['selector'], None)
+        settings.get('extraKnownMarketplaces', {}).pop(receipt['marketplace'], None)
+        self.manager().native_path.write_text(json.dumps(settings))
+        # Leave empty marketplace.json on disk -> MUST block!
+        manifest_path = Path(receipt['manifest'])
+        manifest_path.write_text(json.dumps({'name': receipt['marketplace'], 'plugins': []}) + '\n')
+        blocked = forget_residual_plan(self.manager(), 'tiny@test')
+        self.assertFalse(blocked.report['ready'])
+        self.assertTrue(any(b['code'] == 'marketplace_manifest_exists' for b in blocked.report['blockers']))
+
+    def test_residuals_forget_blocks_malformed_native_json_substructures_and_skill_plugin_selector(self):
+        # P1-1 & P1-2 regression: malformed sub-structures must Fail-Closed (no crash, no fail-open)
+        self.add('tiny', 'plugin', {
+            '.claude-plugin/plugin.json': json.dumps({'name': 'tiny', 'version': '1.0.0'}),
+            'body.txt': 'one',
+        }, '.claude-plugin/plugin.json')
+        self.save()
+        self.manager().plan().apply(self.state)
+        self.profile = yaml.safe_load(self.profile_path.read_text())
+        self.profile['resources']['plugins'].pop('tiny@test')
+        self.save_profile()
+        self.manager().plan().apply(self.state)
+
+        receipt = self.managed()['resources']['tiny@test']['native']['plugin']
+        shutil.rmtree(Path(receipt['market_root']))
+        shutil.rmtree(self.native / 'plugins/cache' / receipt['marketplace'] / 'tiny')
+        (self.native / 'plugins/known_marketplaces.json').write_text('{}')
+        settings = json.loads(self.manager().native_path.read_text())
+        settings.get('enabledPlugins', {}).pop(receipt['selector'], None)
+        settings.get('extraKnownMarketplaces', {}).pop(receipt['marketplace'], None)
+        self.manager().native_path.write_text(json.dumps(settings))
+
+        # Corrupt installed_plugins.json -> plugins is list instead of dict -> must block cleanly (not crash)
+        inst_path = self.native / 'plugins/installed_plugins.json'
+        inst_path.write_text(json.dumps({'version': 2, 'plugins': ['corrupt']}))
+        blocked = forget_residual_plan(self.manager(), 'tiny@test')
+        self.assertFalse(blocked.report['ready'])
+        self.assertTrue(any(b['code'] == 'native_config_unreadable' for b in blocked.report['blockers']))
+
+        # Corrupt enabledPlugins -> list instead of dict -> must block (not fail-open)
+        inst_path.write_text(json.dumps({'version': 2, 'plugins': {}}))
+        settings['enabledPlugins'] = ['corrupt']
+        self.manager().native_path.write_text(json.dumps(settings))
+        blocked2 = forget_residual_plan(self.manager(), 'tiny@test')
+        self.assertFalse(blocked2.report['ready'])
+        self.assertTrue(any(b['code'] == 'native_config_unreadable' for b in blocked2.report['blockers']))
+
+    def test_residuals_forget_blocks_on_missing_shared_marketplace_manifest(self):
+        # P0-1 part 2 regression: missing marketplace.json with sibling on same market must block!
+        self.add('tiny', 'plugin', {
+            '.claude-plugin/plugin.json': json.dumps({'name': 'tiny', 'version': '1.0.0'}),
+            'body.txt': 'one',
+        }, '.claude-plugin/plugin.json')
+        self.add('beta', 'plugin', {
+            '.claude-plugin/plugin.json': json.dumps({'name': 'beta', 'version': '1.0.0'}),
+            'beta.txt': 'b',
+        }, '.claude-plugin/plugin.json')
+        self.save()
+        self.manager().plan().apply(self.state)
+        self.profile = yaml.safe_load(self.profile_path.read_text())
+        self.profile['resources']['plugins'].pop('tiny@test')
+        self.save_profile()
+        self.manager().plan().apply(self.state)
+
+        receipt = self.managed()['resources']['tiny@test']['native']['plugin']
+        shutil.rmtree(Path(receipt['market_root']) / 'packages/tiny')
+        shutil.rmtree(self.native / 'plugins/cache' / receipt['marketplace'] / 'tiny')
+        inst_path = self.native / 'plugins/installed_plugins.json'
+        inst = json.loads(inst_path.read_text())
+        inst['plugins'].pop(receipt['selector'], None)
+        inst_path.write_text(json.dumps(inst))
+        settings = json.loads(self.manager().native_path.read_text())
+        settings.get('enabledPlugins', {}).pop(receipt['selector'], None)
+        self.manager().native_path.write_text(json.dumps(settings))
+        Path(receipt['manifest']).unlink()
+
+        blocked = forget_residual_plan(self.manager(), 'tiny@test')
+        self.assertFalse(blocked.report['ready'])
+        self.assertTrue(any(b['code'] == 'sibling_manifest_snapshot_mismatch' for b in blocked.report['blockers']))
+
+    def test_residuals_forget_blocks_skill_control_plugin_selector(self):
+        # P1-1 regression: Claude Code skill with .claude-plugin/plugin.json -> enabledPlugins[name@skills-dir]
+        self.add('myskill', 'skill', {
+            'SKILL.md': '---\nname: myskill\ndescription: test\n---\nbody\n',
+            '.claude-plugin/plugin.json': json.dumps({'name': 'myskill', 'version': '1.0.0'}),
+        }, 'SKILL.md', options={'control': {'enabled': False}})
+        self.save()
+        self.manager().plan().apply(self.state)
+        self.profile = yaml.safe_load(self.profile_path.read_text())
+        self.profile['resources']['skills'].pop('myskill@test')
+        self.save_profile()
+        self.manager().plan().apply(self.state)
+
+        rec = self.managed()['resources']['myskill@test']
+        shutil.rmtree(Path(rec['cache']))
+        shutil.rmtree(Path(rec['native']['root']))
+        settings = json.loads(self.manager().native_path.read_text())
+        settings.get('skillOverrides', {}).pop('myskill', None)
+        self.manager().native_path.write_text(json.dumps(settings))
+        # enabledPlugins['myskill@skills-dir'] still present -> MUST block!
+        blocked = forget_residual_plan(self.manager(), 'myskill@test')
+        self.assertFalse(blocked.report['ready'])
+        self.assertTrue(any(b['code'] == 'native_config_entry_exists' for b in blocked.report['blockers']))
 
     def test_residuals_forget_blocks_on_sibling_manifest_snapshot_mismatch(self):
         self.add('tiny', 'plugin', {

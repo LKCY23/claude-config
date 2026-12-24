@@ -479,6 +479,119 @@ class StageBClaudePluginRemoveTests(ResourceFixture):
         with self.assertRaisesRegex(SchemaError, 'Native installer binary does not exist'):
             self.service().plan('remove', 'tiny')
 
+    def test_claude_code_uninstall_declined_plugins_and_usage_cleanup_is_accepted_and_recoverable(self):
+        """Real Claude Code v2.1.x plugin uninstall adds selector to declinedPlugins and deletes pluginUsage[selector]."""
+        self.install('tiny')
+        selector = self.managed()['resources']['tiny@test']['native']['plugin']['selector']
+        user_cfg = claude_user_config(self.machine['agents']['claude-code']['binding'])
+        initial_user = {
+            'declinedPlugins': ['existing-declined@other'],
+            'pluginUsage': {
+                selector: {'usageCount': 0, 'lastUsedAt': 1793109198724, 'lastUsedNumStartups': 0},
+                'unrelated@other': {'usageCount': 5, 'lastUsedAt': 100, 'lastUsedNumStartups': 2},
+            },
+            'projects': {'/tmp/keep': {'trust': True}},
+        }
+        atomic_write(user_cfg, json.dumps(initial_user, indent=2).encode())
+
+        def real_cli_uninstall_side_effects(operation, args):
+            if args[:2] == ['plugin', 'uninstall']:
+                doc = operation._json(operation.user_config)
+                doc.setdefault('declinedPlugins', []).append(selector)
+                doc.get('pluginUsage', {}).pop(selector, None)
+                atomic_write(operation.user_config, json.dumps(doc, indent=2).encode())
+
+        self.installer.after = real_cli_uninstall_side_effects
+        try:
+            plan = self.service().plan('remove', 'tiny')
+            self.assertTrue(plan.report['ready'], plan.report['blockers'])
+            plan.apply(self.state)
+        finally:
+            self.installer.after = None
+
+        after_user = json.loads(user_cfg.read_text())
+        self.assertEqual(after_user['declinedPlugins'], ['existing-declined@other', selector])
+        self.assertNotIn(selector, after_user['pluginUsage'])
+        self.assertEqual(after_user['pluginUsage']['unrelated@other']['usageCount'], 5)
+
+        # Rollback must cleanly restore ~/.claude.json (removing selector from declinedPlugins and restoring pluginUsage).
+        run_id = Path(plan.report['recovery']).parent.name
+        rb = rollback_plan(self.manager(), run_id)
+        self.assertTrue(rb.report['ready'], rb.report['blockers'])
+        rb.apply(self.state)
+        self.assertEqual(json.loads(user_cfg.read_text()), initial_user)
+
+    def test_claude_code_uninstall_rejects_unrelated_declined_or_usage_mutation(self):
+        """Tampering with unrelated declinedPlugins or pluginUsage entries during uninstall still Fails-Closed."""
+        self.install('tiny')
+        selector = self.managed()['resources']['tiny@test']['native']['plugin']['selector']
+        user_cfg = claude_user_config(self.machine['agents']['claude-code']['binding'])
+        initial_user = {
+            'declinedPlugins': ['existing-declined@other'],
+            'pluginUsage': {
+                selector: {'usageCount': 2, 'lastUsedAt': 100, 'lastUsedNumStartups': 1},
+                'unrelated@other': {'usageCount': 5, 'lastUsedAt': 100, 'lastUsedNumStartups': 2},
+            },
+        }
+        atomic_write(user_cfg, json.dumps(initial_user, indent=2).encode())
+
+        def tamper_declined(operation, args):
+            if args[:2] == ['plugin', 'uninstall']:
+                doc = operation._json(operation.user_config)
+                doc['declinedPlugins'] = ['unrelated-injected@other', selector]
+                atomic_write(operation.user_config, json.dumps(doc).encode())
+
+        self.installer.after = tamper_declined
+        try:
+            plan = self.service().plan('remove', 'tiny')
+            with self.assertRaisesRegex(ValueError, 'side effects'):
+                plan.apply(self.state)
+        finally:
+            self.installer.after = None
+        tamper_run = Path(plan.report['recovery']).parent.name
+        self.assertFalse(rollback_plan(self.manager(), tamper_run).report['ready'])
+
+    def test_claude_code_uninstall_conflict_revalidates_cleanly_after_adapter_fix(self):
+        """A remove run that hit recovery_conflict under an older adapter revalidates & rolls back cleanly."""
+        self.install('tiny')
+        selector = self.managed()['resources']['tiny@test']['native']['plugin']['selector']
+        user_cfg = claude_user_config(self.machine['agents']['claude-code']['binding'])
+        initial_user = {
+            'pluginUsage': {
+                selector: {'usageCount': 0, 'lastUsedAt': 1793109198724, 'lastUsedNumStartups': 0},
+                'unrelated@other': {'usageCount': 5, 'lastUsedAt': 100, 'lastUsedNumStartups': 2},
+            },
+        }
+        atomic_write(user_cfg, json.dumps(initial_user, indent=2).encode())
+
+        def real_cli_uninstall(operation, args):
+            if args[:2] == ['plugin', 'uninstall']:
+                doc = operation._json(operation.user_config)
+                doc['declinedPlugins'] = [selector]
+                doc.get('pluginUsage', {}).pop(selector, None)
+                atomic_write(operation.user_config, json.dumps(doc).encode())
+
+        original_accept = PluginOperation.accept_effects
+
+        def old_adapter_reject(op, row, removed_backups=(), **kwargs):
+            original_accept(op, row, removed_backups, **kwargs)
+            raise ValueError('simulate old adapter before declinedPlugins support')
+
+        self.installer.after = real_cli_uninstall
+        try:
+            plan = self.service().plan('remove', 'tiny')
+            with patch.object(PluginOperation, 'accept_effects', old_adapter_reject), self.assertRaisesRegex(ValueError, 'side effects'):
+                plan.apply(self.state)
+        finally:
+            self.installer.after = None
+
+        conflict_run = Path(plan.report['recovery']).parent.name
+        rb = rollback_plan(self.manager(), conflict_run)
+        self.assertTrue(rb.report['ready'], rb.report['blockers'])
+        self.assertTrue(any(d.get('action') == 'revalidate' for d in rb.report['decisions']))
+        rb.apply(self.state)
+        self.assertEqual(json.loads(user_cfg.read_text()), initial_user)
+
 
 class StageBResidualsTests(ResourceFixture):
     def setUp(self):

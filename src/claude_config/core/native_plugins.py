@@ -612,22 +612,44 @@ class PluginOperation:
         require(same(masked(before, claims), masked(after, claims)), 'Native installer changed unrelated configuration')
         if self.agent == 'claude-code':
             # Claude records activation of the selected plugin even for plugin
-            # install/enable commands. Claim only its two observed startup
-            # counters, never the entire pluginUsage map or usageCount.
-            usage_keys = ('lastUsedAt', 'lastUsedNumStartups')
-            for document in (parse_json(self._before(row, self.user_config)), self._json(self.user_config) if user_document is None else user_document):
+            # install/enable commands, and uninstall removes the selected
+            # plugin's usage counters and records its selector in declinedPlugins.
+            # Claim only observed selector-scoped metadata, never unrelated plugins.
+            usage_keys = ('usageCount', 'lastUsedAt', 'lastUsedNumStartups') if self.mode == 'remove' else ('lastUsedAt', 'lastUsedNumStartups')
+            selector_set = set(selectors)
+            before_user = parse_json(self._before(row, self.user_config))
+            after_user = self._json(self.user_config) if user_document is None else user_document
+            for document in (before_user, after_user):
                 usage = mapping(document.get('pluginUsage', {}), 'native plugin usage')
                 for selector in selectors:
                     item = mapping(usage.get(selector, {}), 'native plugin startup usage')
                     for key in usage_keys:
                         require(key not in item or type(item[key]) is int and item[key] >= 0,
                                 'Invalid native plugin startup counter')
+                if 'declinedPlugins' in document:
+                    declined = document['declinedPlugins']
+                    require(isinstance(declined, list) and all(isinstance(entry, str) for entry in declined),
+                            'Invalid native declined plugins list')
             startup_claims = [(key,) for key in STARTUP_KEYS] + [
                 ('pluginUsage', selector, key) for selector in selectors for key in usage_keys]
-            for path, claims in ((self.user_config, startup_claims),
-                                 (self.root / 'plugins/known_marketplaces.json', [(name,) for name in markets])):
-                observed = user_document if path == self.user_config and user_document is not None else self._json(path)
-                require(same(masked(parse_json(self._before(row, path)), claims), masked(observed, claims)), 'Native installer changed unrelated metadata')
+
+            def normalize_user_config(document):
+                result = masked(document, startup_claims)
+                if 'declinedPlugins' in result:
+                    remaining_declined = [entry for entry in result['declinedPlugins'] if entry not in selector_set]
+                    if remaining_declined:
+                        result['declinedPlugins'] = remaining_declined
+                    else:
+                        del result['declinedPlugins']
+                return result
+
+            require(same(normalize_user_config(before_user), normalize_user_config(after_user)),
+                    'Native installer changed unrelated metadata')
+            known_markets_path = self.root / 'plugins/known_marketplaces.json'
+            market_claims = [(name,) for name in markets]
+            require(same(masked(parse_json(self._before(row, known_markets_path)), market_claims),
+                         masked(self._json(known_markets_path), market_claims)),
+                    'Native installer changed unrelated metadata')
             path = self.root / 'plugins/installed_plugins.json'
             def remaining(value):
                 value = deepcopy(value)

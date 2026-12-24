@@ -1,18 +1,18 @@
 # claude-config
 
-当前版本 **0.12.0**：管理独立 Agent/App Profiles、固定资源及经过检查的本机配置部署。支持全局状态看板（`status`）、一键同步（`sync` / `sync --pull`）、配置仓库同步（`data status/pull/publish`）、多 Profile 对比协同（`profiles matrix/diff/copy-item`）、交互式冲突解决（`resolve`）、一键基线同步（`baseline`）、命令行自升级（`self-update`）、[统一插件管理入口](references/plugin-management.md) 与 [按范围同步](references/scoped-deployment.md)。
+当前版本 **0.13.0**：管理独立 Agent/App Profiles、固定资源及经过检查的本机配置部署。支持全局状态看板（`status`）、一键同步（`sync` / `sync --pull`）、配置仓库同步（`data status/pull/publish`）、多 Profile 对比协同（`profiles matrix/diff/copy-item`）、交互式冲突解决（`resolve`）、一键基线同步（`baseline`）、受控存储治理（`gc` / `doctor --storage`）、命令行自升级（`self-update`）、[统一插件管理入口](references/plugin-management.md) 与 [按范围同步](references/scoped-deployment.md)。
 
 Claudespace 托管资源正文；Profile 选择配置和资源运行参数；Machine 提供本机绑定。同步结果与会话生效分开报告；部署一致性诊断、技能交接与显式退役沿用[现有规则](references/deployment-consistency.md)。
 
 ## 安装
 
 支持 macOS 和 Linux；原生 Windows 执行器尚不支持。macOS App 适配不自动适用于 Linux。
-先安装 [uv](https://docs.astral.sh/uv/getting-started/installation/)，然后从明确版本的 [GitHub Release](https://github.com/LKCY23/claude-config/releases) 取得 wheel、`constraints.txt` 和 `install.sh`。使用已登录的 GitHub CLI 下载 0.12.0：
+先安装 [uv](https://docs.astral.sh/uv/getting-started/installation/)，然后从明确版本的 [GitHub Release](https://github.com/LKCY23/claude-config/releases) 取得 wheel、`constraints.txt` 和 `install.sh`。使用已登录的 GitHub CLI 下载 0.13.0：
 
 ```sh
-gh release download v0.12.0 --repo LKCY23/claude-config --dir ./claude-config-v0.12.0 \
+gh release download v0.13.0 --repo LKCY23/claude-config --dir ./claude-config-v0.13.0 \
   --pattern '*.whl' --pattern constraints.txt --pattern install.sh
-bash ./claude-config-v0.12.0/install.sh ./claude-config-v0.12.0/claude_config-0.12.0-py3-none-any.whl
+bash ./claude-config-v0.13.0/install.sh ./claude-config-v0.13.0/claude_config-0.13.0-py3-none-any.whl
 claude-config --version
 ```
 
@@ -36,6 +36,8 @@ claude-config profiles matrix                           # 跨 Profile / 跨机�
 claude-config plugin upgrade <plugin> --agent <agent> --local-only  # 仅本机临时钉死；--promote 写入锁；unlock 回归 catalog
 claude-config resolve --agent codex                     # 引导式解决冲突（支持 --choose POINTER=ACTION 非交互）
 claude-config report last                               # 查看最近保存的报告（终端交互树，支持 --format json/text）
+claude-config doctor --storage --no-save                # 只读盘点 .state 各类存储体积与超 30 天未动目录
+claude-config gc --only reports --compress-reports      # 默认只读预览；按 --only reports|runs|sources|trash 分步预览后 --write --expect-plan-id 执行
 ```
 
 单端预览、按范围同步与健康诊断：

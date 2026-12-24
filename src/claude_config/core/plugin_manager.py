@@ -222,18 +222,27 @@ class PluginManager:
         return previous, operation.native(previous)
 
     def prepare_source(self, source):
-        from ..fetch_baseline import prepare_git
+        from ..fetch_baseline import _accepts_sparse_paths, prepare_git
+        from .sparse_checkout import normalize_sparse_paths
         active_lease = self.lease if self.lease is not None else current_storage_lease()
         if active_lease is not None:
             active_lease.add_commit(source['repo'], source['commit'])
         self.referenced_sources.append((source['repo'], source['commit']))
         root = self.manager.state_root / 'sources' / source['repo'].replace('/', '--') / source['commit']
+        sparse_paths = normalize_sparse_paths([source['path']]) if source.get('path') else None
         if self.fetcher is not None:
-            created = self.fetcher(root, source['repo'], source['commit'])
-        elif self.git_transport == DEFAULT_GIT_TRANSPORT:
-            created = prepare_git(root, source['repo'], source['commit'])
+            created = (
+                self.fetcher(root, source['repo'], source['commit'], sparse_paths=sparse_paths)
+                if sparse_paths is not None and _accepts_sparse_paths(self.fetcher)
+                else self.fetcher(root, source['repo'], source['commit'])
+            )
         else:
-            created = prepare_git(root, source['repo'], source['commit'], git_transport=self.git_transport)
+            kwargs = {}
+            if self.git_transport != DEFAULT_GIT_TRANSPORT:
+                kwargs['git_transport'] = self.git_transport
+            if sparse_paths is not None and _accepts_sparse_paths(prepare_git):
+                kwargs['sparse_paths'] = sparse_paths
+            created = prepare_git(root, source['repo'], source['commit'], **kwargs)
         verify_git(root, source['repo'], source['commit'])
         if created:
             self.prepared.append({'repo': source['repo'], 'commit': source['commit'], 'path': str(root)})

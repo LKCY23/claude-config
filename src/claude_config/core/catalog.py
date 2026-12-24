@@ -17,7 +17,7 @@ from .transaction import PlanStale
 
 def git(root, *args, input=None):
     env = {key: value for key, value in os.environ.items() if not key.startswith('GIT_')}
-    result = subprocess.run(['git', '--literal-pathspecs', '-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null', '-C', str(root), *args],
+    result = subprocess.run(['git', '--no-optional-locks', '--literal-pathspecs', '-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null', '-C', str(root), *args],
                             env=env, input=input, capture_output=True, timeout=20)
     if result.returncode:
         raise SchemaError('Cannot inspect the selected Git source')
@@ -60,6 +60,7 @@ class CatalogResolver:
         self.repositories = []
         self._verified = set()
         self._tracked_cache = {}
+        self._skip_worktree_cache = {}
 
     def _verify(self, root, repo, commit):
         root = Path(root).resolve()
@@ -112,6 +113,22 @@ class CatalogResolver:
         for files, name, _, oid in requests:
             require(contents[oid] == files[name], 'Resource content differs from its pinned Git object')
 
+    def _skip_worktree_paths(self, repository):
+        repository = Path(repository).resolve()
+        cached = self._skip_worktree_cache.get(repository)
+        if cached is not None:
+            return cached
+        raw = git(repository, 'ls-files', '-v', '-z')
+        skipped = set()
+        for entry in raw.split(b'\0'):
+            if not entry or len(entry) < 3 or entry[1:2] != b' ':
+                continue
+            if entry[:1] == b'S':
+                skipped.add(entry[2:].decode('utf-8'))
+        result = frozenset(skipped)
+        self._skip_worktree_cache[repository] = result
+        return result
+
     def _catalog(self, alias):
         if alias in self.loaded:
             return self.loaded[alias]
@@ -124,6 +141,11 @@ class CatalogResolver:
         root = reference.resolve()
         self.manager.references[reference] = root
         self._verify(root, declared['repo'], declared['commit'])
+        skipped = self._skip_worktree_paths(root)
+        rel_dir = Path(declared['path']).as_posix().strip('/')
+        rel_catalog = 'catalog.json' if rel_dir in ('', '.') else rel_dir + '/catalog.json'
+        require(rel_catalog not in skipped,
+                f'Catalog "{alias}" path "{declared["path"]}" is not materialized in sparse checkout; re-fetch or sync while online to expand it')
         directory = within(root, declared['path'])
         self.manager.references[root / declared['path']] = directory
         value, content, _ = self.manager._read(directory / 'catalog.json', parse_json)
@@ -136,11 +158,20 @@ class CatalogResolver:
 
     def _tree(self, repository, root, entry, *, pending_blobs=None):
         files, modes = {}, {}
+        repo_key = Path(repository).resolve()
+        relative = root.relative_to(repository).as_posix()
+        skipped = self._skip_worktree_paths(repo_key)
+        if skipped:
+            has_skipped = (
+                bool(skipped)
+                if relative == '.'
+                else any(p == relative or p.startswith(relative + '/') for p in skipped)
+            )
+            require(not has_skipped,
+                    f'Resource path "{relative}" is not materialized in sparse checkout; re-fetch or sync while online to expand it')
         is_file = root.is_file()
         base = root.parent if is_file else root
         require(is_file or root.is_dir(), 'Resource source is not a file or directory')
-        repo_key = Path(repository).resolve()
-        relative = root.relative_to(repository).as_posix()
         index = self._tracked_index(repo_key)
         tracked = {}
         for rel_name, entries in index.items():
@@ -237,6 +268,16 @@ class CatalogResolver:
                     repository = external.resolve()
                     self.manager.references[external] = repository
                     self._verify(repository, source['repo'], source['commit'])
+                    skipped = self._skip_worktree_paths(repository)
+                    if skipped:
+                        rel_src = Path(source['path']).as_posix().strip('/')
+                        has_skipped = (
+                            bool(skipped)
+                            if rel_src in ('', '.')
+                            else any(p == rel_src or p.startswith(rel_src + '/') for p in skipped)
+                        )
+                        require(not has_skipped,
+                                f'Resource path "{source["path"]}" is not materialized in sparse checkout; re-fetch or sync while online to expand it')
                     root = within(repository, source['path'])
                 else:
                     root = within(catalog_root, source['path'])

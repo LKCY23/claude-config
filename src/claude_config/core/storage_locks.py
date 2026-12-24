@@ -45,7 +45,11 @@ _LEASE_REQUIRED_KEYS = (
     'schema_version', 'kind', 'lease_id', 'operation',
     'created_at', 'owner', 'repos_commits',
 )
-_MARKER_KEYS = ('schema_version', 'kind', 'repo', 'commit', 'transport', 'created_at')
+_MARKER_KEYS = (
+    'schema_version', 'kind', 'repo', 'commit', 'transport', 'created_at',
+    'checkout_mode', 'sparse_paths',
+)
+_VALID_CHECKOUT_MODES = frozenset(('full', 'sparse'))
 _STAGING_MARKER_KEYS = ('schema_version', 'kind', 'repo', 'commit', 'owner', 'lease_id', 'created_at')
 
 _ACTIVE_LEASE: ContextVar['StorageLease | None'] = ContextVar('claude_config_active_storage_lease', default=None)
@@ -131,6 +135,39 @@ def storage_lock(state_root, *, exclusive=False, nonblocking=False):
         mode |= fcntl.LOCK_NB
     try:
         fcntl.flock(fd, mode)
+        try:
+            yield lock_path
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
+@contextmanager
+def source_checkout_lock(state_root, repo, commit):
+    """Acquire per-checkout exclusive lock <state_root>/locks/sources/<slug>-<commit>.lock.
+
+    Always acquire `storage_lock(state_root, exclusive=False)` BEFORE this lock to maintain
+    a strict global lock ordering. Lock files never live inside the checkout directory.
+    """
+    entry = _normalize_commit_entry(repo, commit)
+    root = _check_safe_dir(_check_no_symlink_ancestors(state_root), 'State root')
+    locks_dir = _check_safe_dir(root / 'locks', 'Locks directory')
+    private_dir(locks_dir)
+    sources_locks = _check_safe_dir(locks_dir / 'sources', 'Sources locks directory')
+    private_dir(sources_locks)
+    slug = entry['repo'].replace('/', '--').lower()
+    lock_path = sources_locks / f'{slug}-{entry["commit"]}.lock'
+    if lock_path.is_symlink():
+        raise ValueError(f'Source checkout lock cannot be a symlink: {lock_path}')
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, 'O_NOFOLLOW', 0)
+    fd = os.open(lock_path, flags, 0o600)
+    try:
+        os.chmod(lock_path, 0o600)
+    except OSError:
+        pass
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
         try:
             yield lock_path
         finally:
@@ -581,8 +618,10 @@ def inspect_leases(state_root, *, now=None):
     return result
 
 
-def write_source_marker(checkout_dir, repo, commit, *, transport=None):
+def write_source_marker(checkout_dir, repo, commit, *, transport=None, checkout_mode='full', sparse_paths=None):
     """Write tool provenance marker inside <checkout_dir>/.git/claude-config-source.json."""
+    from .sparse_checkout import normalize_sparse_paths
+
     checkout_dir = Path(checkout_dir)
     if checkout_dir.is_symlink() or not checkout_dir.is_dir():
         raise ValueError(f'Prepared checkout cannot be a symlink or non-directory: {checkout_dir}')
@@ -592,6 +631,8 @@ def write_source_marker(checkout_dir, repo, commit, *, transport=None):
     entry = _normalize_commit_entry(repo, commit)
     if transport is not None and (not isinstance(transport, str) or not transport.strip()):
         raise ValueError(f'Invalid source marker transport: {transport!r}')
+    if checkout_mode not in _VALID_CHECKOUT_MODES:
+        raise ValueError(f'Invalid source marker checkout_mode: {checkout_mode!r}')
     marker_path = git_dir / 'claude-config-source.json'
     if marker_path.is_symlink():
         raise ValueError(f'Source marker cannot be a symlink: {marker_path}')
@@ -602,13 +643,23 @@ def write_source_marker(checkout_dir, repo, commit, *, transport=None):
         'commit': entry['commit'],
         'transport': transport,
         'created_at': datetime.now(timezone.utc).isoformat(),
+        'checkout_mode': checkout_mode,
     }
+    if checkout_mode == 'sparse':
+        normalized = normalize_sparse_paths(sparse_paths)
+        if not normalized:
+            raise ValueError('Sparse source marker requires at least one valid relative path')
+        doc['sparse_paths'] = list(normalized)
+    elif sparse_paths is not None:
+        raise ValueError('Full source marker cannot specify sparse_paths')
     atomic_write(marker_path, _encode_json(doc), 0o600)
     return marker_path
 
 
 def read_source_marker(checkout_dir):
     """Read and validate <checkout_dir>/.git/claude-config-source.json, returning None if absent."""
+    from .sparse_checkout import normalize_sparse_paths
+
     checkout_dir = Path(checkout_dir)
     if checkout_dir.is_symlink() or not checkout_dir.is_dir():
         raise ValueError(f'Prepared checkout cannot be a symlink or non-directory: {checkout_dir}')
@@ -640,6 +691,21 @@ def read_source_marker(checkout_dir):
     if not isinstance(created_at, str) or not created_at:
         raise ValueError('Invalid source provenance marker created_at')
     _parse_iso_utc(created_at)
+    mode = doc.get('checkout_mode', 'full')
+    if not isinstance(mode, str) or mode not in _VALID_CHECKOUT_MODES:
+        raise ValueError(f'Invalid source provenance marker checkout_mode: {mode!r}')
+    if mode == 'sparse':
+        raw_paths = doc.get('sparse_paths')
+        if not isinstance(raw_paths, list) or not raw_paths or not all(isinstance(p, str) for p in raw_paths):
+            raise ValueError('Sparse source provenance marker requires a non-empty sparse_paths list')
+        try:
+            normalized = normalize_sparse_paths(raw_paths)
+        except Exception as exc:
+            raise ValueError(f'Invalid sparse_paths in source provenance marker: {exc}') from exc
+        if not normalized or list(normalized) != raw_paths:
+            raise ValueError('Sparse source provenance marker sparse_paths are not normalized')
+    elif 'sparse_paths' in doc and doc['sparse_paths'] is not None:
+        raise ValueError('Full source provenance marker cannot specify sparse_paths')
     return doc
 
 

@@ -482,6 +482,9 @@ def inspect_trash_transactions(state_root):
                     except (OSError, ValueError) as exc:
                         tx_conflicts.append((row['trash_name'], f'partial_trash_unsafe:{exc}'))
                         continue
+                    if actual_bytes > row['logical_bytes']:
+                        tx_conflicts.append((row['trash_name'], 'partial_trash_size_increased'))
+                        continue
                     purge_bytes += actual_bytes
                     reconciled_entries.append({
                         **row,

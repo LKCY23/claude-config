@@ -1732,6 +1732,22 @@ class Phase1CTrashCrashRecoveryTests(unittest.TestCase):
             self.assertEqual(rep['results'][0]['durability'], 'partial_delete_unknown')
             self.assertEqual(directory_content_sha256(trash_path)[2], size_before)
 
+    def test_partial_deleting_entry_with_increased_size_is_flagged_as_conflict(self):
+        """Independent Audit P2-2: state='deleting' directory whose size grew above logical_bytes must conflict, not resume."""
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / '.state'
+            tx, _, trash_path = self._setup_staged_tx(state, 'b' * 32, entry_state='deleting')
+            # Inject extra bytes so current_bytes > row['logical_bytes']
+            (trash_path / 'unexpected-added-file.txt').write_text('x' * 2048, encoding='utf-8')
+            info = inspect_trash_transactions(state)
+            self.assertEqual(info['resumable'], [])
+            self.assertTrue(any(
+                w['code'] == 'gc_trash_conflict' and 'partial_trash_size_increased' in w['reason']
+                for w in info['warnings']
+            ), info['warnings'])
+            plan = build_gc_plan(state, only=['trash'])
+            self.assertEqual(plan['gc']['counts']['resume_purge'], 0)
+
 
 if __name__ == '__main__':
     unittest.main()

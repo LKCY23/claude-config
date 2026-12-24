@@ -189,7 +189,13 @@ def validate_lease(value, expected_lease_id):
             if not isinstance(items, list):
                 raise ValueError(f'Storage lease {list_key} must be a list')
             for item in items:
-                if not isinstance(item, str) or not item or not Path(item).is_absolute() or '..' in Path(item).parts:
+                if (
+                    not isinstance(item, str)
+                    or not item
+                    or '\x00' in item
+                    or not Path(item).is_absolute()
+                    or '..' in Path(item).parts
+                ):
                     raise ValueError(f'Invalid path in storage lease {list_key}: {item!r}')
     return value
 

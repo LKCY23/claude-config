@@ -773,6 +773,101 @@ class Phase1DSourcesGCTests(unittest.TestCase):
             self.assertTrue(extra_file.is_file())
             self.assertTrue(manifest_path.is_file())
 
+    def test_git_objects_refs_alternates_dangling_and_custom_config_protected(self):
+        """Independent Audit P0 + P1 + P2-3: .git/objects, .git/refs, alternates, dangling objects, custom .git/config, and deduplicated managed blockers."""
+        from claude_config.core import gc_trash as gt
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            config_dir = root / 'config'
+            state = config_dir / '.state'
+            config_dir.mkdir()
+            (config_dir / 'catalogs.yaml').write_text(yaml.safe_dump({'schema_version': 1, 'catalogs': {}}), encoding='utf-8')
+            kw = dict(config_dir=config_dir, only=['sources'], include_unreferenced_sources=True)
+
+            # 1) Post-preview file in .git/objects/ -> plan_id changes, PlanStale, file survives
+            co1, c1 = _make_clean_checkout(state, 'owner/obj1', {'a.txt': 'hello\n'})
+            p1 = build_gc_plan(state, **kw)
+            self.assertEqual(p1['gc']['counts']['delete_sources'], 1)
+            secret_obj = co1 / '.git' / 'objects' / 'my-secret-backup.txt'
+            secret_obj.write_text('secret\n', encoding='utf-8')
+            p1_after = build_gc_plan(state, **kw)
+            self.assertNotEqual(p1_after['plan_id'], p1['plan_id'])
+            self.assertEqual(p1_after['gc']['counts']['delete_sources'], 0)
+            with self.assertRaises(PlanStale):
+                execute_gc_plan(state, expect_plan_id=p1['plan_id'], **kw)
+            self.assertTrue(secret_obj.is_file())
+            shutil.rmtree(co1)
+
+            # 2) Post-preview file in .git/refs/ -> plan_id changes, PlanStale, file survives
+            co2, c2 = _make_clean_checkout(state, 'owner/ref2', {'a.txt': 'hello\n'})
+            p2 = build_gc_plan(state, **kw)
+            ref_secret = co2 / '.git' / 'refs' / 'user-notes.txt'
+            ref_secret.write_text('notes\n', encoding='utf-8')
+            p2_after = build_gc_plan(state, **kw)
+            self.assertNotEqual(p2_after['plan_id'], p2['plan_id'])
+            self.assertEqual(p2_after['gc']['counts']['delete_sources'], 0)
+            with self.assertRaises(PlanStale):
+                execute_gc_plan(state, expect_plan_id=p2['plan_id'], **kw)
+            self.assertTrue(ref_secret.is_file())
+            shutil.rmtree(co2)
+
+            # 3) Mid-execution race injecting into .gc-trash/<tx>/<trash>/.git/objects/ -> PlanStale!
+            co3, c3 = _make_clean_checkout(state, 'owner/raceobj', {'a.txt': 'hello\n'})
+            p3 = build_gc_plan(state, **kw)
+            real_write = gt.atomic_write
+            injected = []
+
+            def mutate_obj(where, content, *a, **kw_inner):
+                real_write(where, content, *a, **kw_inner)
+                if Path(where).name == 'manifest.json' and not injected:
+                    manifest = json.loads(content)
+                    row = manifest['entries'][0]
+                    if row['state'] == 'staged':
+                        extra = Path(where).parent / row['trash_name'] / '.git' / 'objects' / 'injected-in-trash.txt'
+                        extra.write_text('injected', encoding='utf-8')
+                        injected.append((extra, Path(where)))
+
+            with patch.object(gt, 'atomic_write', mutate_obj):
+                with self.assertRaises(PlanStale):
+                    execute_gc_plan(state, expect_plan_id=p3['plan_id'], **kw)
+            self.assertEqual(len(injected), 1)
+            self.assertTrue(injected[0][0].is_file())
+            self.assertTrue(injected[0][1].is_file())
+            shutil.rmtree(state / '.gc-trash')
+
+            # 4) .git/objects/info/alternates -> REJECTED
+            co4, c4 = _make_clean_checkout(state, 'owner/alt4', {'a.txt': 'hello\n'})
+            alt_file = co4 / '.git' / 'objects' / 'info' / 'alternates'
+            alt_file.parent.mkdir(parents=True, exist_ok=True)
+            alt_file.write_text('/tmp/other/objects\n', encoding='utf-8')
+            with self.assertRaises(ValueError):
+                verify_disposable_checkout(co4, 'owner--alt4', c4)
+
+            # 5) Dangling local Git object (git hash-object -w) -> REJECTED
+            co5, c5 = _make_clean_checkout(state, 'owner/dang5', {'a.txt': 'hello\n'})
+            subprocess.run(
+                ['git', '-C', str(co5), 'hash-object', '-w', '--stdin'],
+                input='local secret blob\n', text=True, check=True, capture_output=True,
+            )
+            with self.assertRaises(ValueError):
+                verify_disposable_checkout(co5, 'owner--dang5', c5)
+
+            # 6) Custom .git/config keys (core.hooksPath / alias.*) -> REJECTED (P1)
+            co6, c6 = _make_clean_checkout(state, 'owner/cfg6', {'a.txt': 'hello\n'})
+            with (co6 / '.git' / 'config').open('a', encoding='utf-8') as fh:
+                fh.write('\n[core]\n\thooksPath = /tmp/custom-hooks\n[alias]\n\tdeploy = !echo hi\n')
+            with self.assertRaises(ValueError):
+                verify_disposable_checkout(co6, 'owner--cfg6', c6)
+
+            # 7) Corrupt managed/*.json emits single deduplicated blocker on --only sources (P2-3)
+            (state / 'managed').mkdir(parents=True, exist_ok=True)
+            (state / 'managed' / 'claude-code.json').write_text('{broken', encoding='utf-8')
+            p_bad = build_gc_plan(state, **kw)
+            self.assertFalse(p_bad['ready'])
+            corrupt_blks = [b for b in p_bad['blockers'] if b['code'] == 'corrupt_managed_file']
+            self.assertEqual(len(corrupt_blks), 1)
+
 
 if __name__ == '__main__':
     unittest.main()

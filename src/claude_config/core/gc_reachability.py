@@ -42,6 +42,27 @@ _ALLOWED_GIT_TOP_FILES = frozenset((
 ))
 _ALLOWED_GIT_TOP_DIRS = frozenset(('hooks', 'info', 'logs', 'objects', 'refs', 'branches'))
 _ALLOWED_GIT_INFO_FILES = frozenset(('exclude', 'attributes', 'refs'))
+_ALLOWED_GIT_REFS_DIRS = frozenset(('heads', 'tags'))
+_ALLOWED_GIT_OBJECTS_INFO_FILES = frozenset(('packs', 'commit-graph'))
+_LOOSE_OBJ_DIR_RE = re.compile(r'^[0-9a-f]{2}$')
+_LOOSE_OBJ_FILE_RE = re.compile(r'^[0-9a-f]{38}$')
+_PACK_FILE_RE = re.compile(r'^(?:pack-[0-9a-f]{40}\.(?:pack|idx|rev|bitmap|mtimes)|multi-pack-index)$')
+_ALLOWED_GIT_CONFIG_KEYS = frozenset((
+    'core.repositoryformatversion',
+    'core.filemode',
+    'core.bare',
+    'core.logallrefupdates',
+    'core.ignorecase',
+    'core.precomposeunicode',
+    'core.symlinks',
+    'core.autocrlf',
+    'core.fscache',
+    'remote.origin.url',
+    'remote.origin.fetch',
+    'remote.origin.promisor',
+    'remote.origin.partialclonefilter',
+    'gc.auto',
+))
 DEFAULT_RELEASE_GRACE_DAYS = 7
 
 
@@ -308,6 +329,77 @@ def verify_disposable_checkout(checkout_dir, expected_slug, expected_commit, *, 
                         raise ValueError('checkout .git/logs/refs contains unexpected reflogs')
             else:
                 raise ValueError(f'checkout .git/logs contains unexpected entry: {log_item.name}')
+
+    # Positive allowlist for `.git/config` local keys (reject custom hooksPath, aliases, user settings, etc.)
+    cfg_res = git_readonly(resolved_root, 'config', '--local', '--list', '--null')
+    if cfg_res.returncode != 0:
+        raise ValueError('git config --local --list failed')
+    for raw_cfg in cfg_res.stdout.split('\0'):
+        if not raw_cfg:
+            continue
+        cfg_key = raw_cfg.split('\n', 1)[0].strip().lower()
+        if cfg_key not in _ALLOWED_GIT_CONFIG_KEYS and not cfg_key.startswith('extensions.'):
+            raise ValueError(f'checkout .git/config contains unexpected local setting: {cfg_key}')
+
+    # Positive allowlist for `.git/refs/` (no files, no symlinks, only empty heads/tags directories)
+    refs_dir = git_dir / 'refs'
+    if refs_dir.is_symlink():
+        raise ValueError('checkout .git/refs is a symlink')
+    if refs_dir.is_dir():
+        for ref_item in sorted(refs_dir.iterdir(), key=lambda p: p.name):
+            if ref_item.is_symlink() or not ref_item.is_dir():
+                raise ValueError(f'checkout .git/refs contains unexpected entry: {ref_item.name}')
+            if ref_item.name not in _ALLOWED_GIT_REFS_DIRS:
+                raise ValueError(f'checkout .git/refs contains unexpected directory: {ref_item.name}')
+            if any(ref_item.iterdir()):
+                raise ValueError(f'checkout .git/refs/{ref_item.name} is non-empty')
+            git_meta_entries.append(['refs_dir', ref_item.name])
+
+    # Positive allowlist & full content hashing for `.git/objects/` (reject alternates, arbitrary files, symlinks)
+    objects_dir = git_dir / 'objects'
+    if objects_dir.is_symlink() or not objects_dir.is_dir():
+        raise ValueError('checkout .git/objects is missing or a symlink')
+    for obj_top in sorted(objects_dir.iterdir(), key=lambda p: p.name):
+        if obj_top.is_symlink() or not obj_top.is_dir():
+            raise ValueError(f'checkout .git/objects contains unexpected entry: {obj_top.name}')
+        if _LOOSE_OBJ_DIR_RE.fullmatch(obj_top.name):
+            for leaf in sorted(obj_top.iterdir(), key=lambda p: p.name):
+                st = leaf.lstat()
+                if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                    raise ValueError(f'checkout .git/objects/{obj_top.name} contains non-regular entry: {leaf.name}')
+                if not _LOOSE_OBJ_FILE_RE.fullmatch(leaf.name):
+                    raise ValueError(f'checkout .git/objects/{obj_top.name} contains non-object file: {leaf.name}')
+                git_meta_entries.append(['object', f'{obj_top.name}/{leaf.name}', st.st_size, _file_sha256(leaf)])
+        elif obj_top.name == 'pack':
+            for leaf in sorted(obj_top.iterdir(), key=lambda p: p.name):
+                st = leaf.lstat()
+                if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                    raise ValueError(f'checkout .git/objects/pack contains non-regular entry: {leaf.name}')
+                if not _PACK_FILE_RE.fullmatch(leaf.name):
+                    raise ValueError(f'checkout .git/objects/pack contains unexpected file: {leaf.name}')
+                git_meta_entries.append(['object', f'pack/{leaf.name}', st.st_size, _file_sha256(leaf)])
+        elif obj_top.name == 'info':
+            for leaf in sorted(obj_top.iterdir(), key=lambda p: p.name):
+                st = leaf.lstat()
+                if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                    raise ValueError(f'checkout .git/objects/info contains non-regular entry: {leaf.name}')
+                if leaf.name not in _ALLOWED_GIT_OBJECTS_INFO_FILES:
+                    raise ValueError(f'checkout .git/objects/info contains unexpected file: {leaf.name}')
+                git_meta_entries.append(['object', f'info/{leaf.name}', st.st_size, _file_sha256(leaf)])
+        else:
+            raise ValueError(f'checkout .git/objects contains unexpected directory: {obj_top.name}')
+
+    # Reject dangling/unreachable local Git objects not reachable from fixed HEAD
+    rev_objs_res = git_readonly(resolved_root, 'rev-list', '--objects', 'HEAD')
+    if rev_objs_res.returncode != 0:
+        raise ValueError('git rev-list --objects HEAD failed')
+    reachable_oids = {line.split()[0] for line in rev_objs_res.stdout.splitlines() if line.strip()}
+    all_objs_res = git_readonly(resolved_root, 'cat-file', '--batch-all-objects', '--batch-check=%(objectname)')
+    if all_objs_res.returncode != 0:
+        raise ValueError('git cat-file --batch-all-objects failed')
+    all_oids = {line.strip() for line in all_objs_res.stdout.splitlines() if line.strip()}
+    if all_oids - reachable_oids:
+        raise ValueError('checkout contains unreachable/dangling local git objects')
 
     # Gate 5: Provenance marker (managed or legacy verified)
     marker = read_source_marker(resolved_root)
@@ -899,7 +991,7 @@ def plan_sources_and_releases_gc(
         if mdir.is_symlink():
             blockers.append({
                 'code': f'symlink_{sub}_dir',
-                'path': ['gc', 'sources', sub],
+                'path': ['gc', sub],
                 'reason': f'{sub} 目录是符号链接，已阻断 sources 与 releases 清理。',
             })
             continue
@@ -909,7 +1001,7 @@ def plan_sources_and_releases_gc(
             if entry.is_symlink():
                 blockers.append({
                     'code': f'symlink_{sub}_file',
-                    'path': ['gc', 'sources', sub, entry.name],
+                    'path': ['gc', sub, entry.name],
                     'reason': f'{sub}/{entry.name} 是符号链接，已阻断 sources 与 releases 清理。',
                 })
                 continue
@@ -928,7 +1020,7 @@ def plan_sources_and_releases_gc(
             except (OSError, ValueError, SchemaError) as exc:
                 blockers.append({
                     'code': f'corrupt_{sub}_file',
-                    'path': ['gc', 'sources', sub, entry.name],
+                    'path': ['gc', sub, entry.name],
                     'reason': f'{sub}/{entry.name} 无法解析（{exc}），已阻断 sources 与 releases 清理。',
                 })
 

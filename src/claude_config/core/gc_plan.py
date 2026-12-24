@@ -1588,7 +1588,13 @@ def build_gc_plan(
         [*report_actions, *run_actions, *source_actions, *trash_actions],
         key=lambda row: (row['category'], row['action'], row['relative_path']),
     )
-    blockers = [*report_blockers, *run_blockers, *source_blockers, *trash_blockers]
+    blockers = []
+    seen_blockers = set()
+    for blk in (*report_blockers, *run_blockers, *source_blockers, *trash_blockers):
+        bkey = (blk.get('code'), tuple(blk.get('path', ())))
+        if bkey not in seen_blockers:
+            seen_blockers.add(bkey)
+            blockers.append(blk)
     warnings = [*report_warnings, *run_warnings, *source_warnings, *trash_warnings]
     for item in storage.get('other_directory_details', []):
         if item.get('stale'):

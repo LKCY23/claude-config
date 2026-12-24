@@ -210,6 +210,22 @@ class StorageLocksPhase1DTests(unittest.TestCase):
             self.assertEqual(revoke_preview_pin_leases(state, repos_commits=[('a/b', 'c' * 40)]), 0)
             list_kind.unlink()
 
+            # Independent Audit P2-1: NUL byte in lease path list must produce structured blocker, never crash
+            nul_lease = leases_dir / ('5' * 32 + '.json')
+            nul_lease.write_text(json.dumps({
+                'schema_version': 1,
+                'kind': 'active-operation',
+                'lease_id': '5' * 32,
+                'operation': 'fetch-baseline',
+                'created_at': datetime.now(timezone.utc).isoformat(),
+                'owner': _exited_owner(),
+                'repos_commits': [],
+                'staging_dirs': ['/tmp/foo\x00bar'],
+            }), encoding='utf-8')
+            insp_nul = inspect_leases(state)
+            self.assertTrue(any(b['code'] == 'corrupt_storage_lease' for b in insp_nul['blockers']))
+            nul_lease.unlink()
+
             target = Path(tmp) / 'external.json'
             target.write_text('{}', encoding='utf-8')
             sym_lease = leases_dir / ('3' * 32 + '.json')

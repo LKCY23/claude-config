@@ -27,6 +27,7 @@ from .core.source_transport import (
     prepare_git as _prepare_git,
     validate_git_transport,
 )
+from .core.sparse_checkout import normalize_sparse_paths
 from .core.storage_locks import DEFAULT_PREVIEW_LEASE_HOURS, StorageLease, storage_lock
 from .core.transaction import atomic_write
 
@@ -80,9 +81,62 @@ def release_record(repo, commit, alias):
     return raw
 
 
-def prepare_git(root, repo, commit, *, git_transport=DEFAULT_GIT_TRANSPORT):
+def prepare_git(root, repo, commit, *, git_transport=DEFAULT_GIT_TRANSPORT, sparse_paths=None, evidence_pairs=()):
     """Keep existing checkouts intact; publish a new checkout only when complete."""
-    return _prepare_git(root, repo, commit, git_transport=git_transport, runner=command)
+    if sparse_paths is None and not evidence_pairs:
+        return _prepare_git(root, repo, commit, git_transport=git_transport, runner=command)
+    return _prepare_git(
+        root,
+        repo,
+        commit,
+        git_transport=git_transport,
+        runner=command,
+        sparse_paths=sparse_paths,
+        evidence_pairs=evidence_pairs,
+    )
+
+
+def _accepts_sparse_paths(fn):
+    import inspect
+    target = getattr(fn, 'side_effect', None)
+    if callable(target):
+        fn = target
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    return 'sparse_paths' in sig.parameters or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+    )
+
+
+def _call_prepare_git(root, repo, commit, *, git_transport=DEFAULT_GIT_TRANSPORT, sparse_paths=None, evidence_pairs=()):
+    """Invoke module-level `prepare_git` while keeping compatibility with patched test stubs."""
+    import inspect
+    kwargs = {}
+    if git_transport != DEFAULT_GIT_TRANSPORT:
+        kwargs['git_transport'] = git_transport
+    if sparse_paths is not None and _accepts_sparse_paths(prepare_git):
+        kwargs['sparse_paths'] = sparse_paths
+        if evidence_pairs:
+            fn = getattr(prepare_git, 'side_effect', None)
+            target = fn if callable(fn) else prepare_git
+            try:
+                sig = inspect.signature(target)
+                if 'evidence_pairs' in sig.parameters or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                ):
+                    kwargs['evidence_pairs'] = evidence_pairs
+            except (TypeError, ValueError):
+                pass
+    return prepare_git(root, repo, commit, **kwargs)
+
+
+def _external_evidence_pair(source, item, agent):
+    validation = (item.get('compatibility') or {}).get(agent, {}).get('validation') or {}
+    if validation.get('status') in ('passed', 'failed') and isinstance(validation.get('evidence'), str) and validation['evidence']:
+        return (source['path'], validation['evidence'])
+    return None
 
 
 def fetch(manager, alias, release, source_map=None, *, report=None, git_transport=DEFAULT_GIT_TRANSPORT):
@@ -104,9 +158,17 @@ def fetch(manager, alias, release, source_map=None, *, report=None, git_transpor
     report['scope'] = [['catalogs', name] for name in aliases]
     impacts = []
     with StorageLease(manager.state_root, 'fetch-baseline') as lease:
+        # Aggregate catalog sparse paths per (repo_lower, commit) across the baseline group
+        # so multi-alias repos materialize all needed catalog subtrees in a single sparse fetch.
+        mapping_doc = manager._read(Path(source_map).absolute(), parse_yaml)[0] if source_map else None
+        group_sparse_by_repo = {}
+        for name in aliases:
+            t = catalog_target(catalogs['catalogs'][name], name, commit, mapping_doc)
+            group_sparse_by_repo.setdefault((t['repo'].lower(), commit), []).append(t['path'])
         for name in [sibling for sibling in aliases if sibling != alias] + [alias]:
             _fetch_one(manager, name, release, source_map, catalogs, commit, report, aliases,
-                       git_transport=git_transport, access_state=access_state, lease=lease)
+                       git_transport=git_transport, access_state=access_state, lease=lease,
+                       group_sparse_by_repo=group_sparse_by_repo)
             impacts.extend(report['impacts'])
         report['impacts'] = impacts
         # Issue a 24h staged-preview-pin grace lease even when reusing an older release record
@@ -116,7 +178,8 @@ def fetch(manager, alias, release, source_map=None, *, report=None, git_transpor
 
 
 def _fetch_one(manager, alias, release, source_map, catalogs, commit, report, aliases,
-               *, git_transport=DEFAULT_GIT_TRANSPORT, access_state=None, lease=None):
+               *, git_transport=DEFAULT_GIT_TRANSPORT, access_state=None, lease=None,
+               group_sparse_by_repo=None):
     mapping = manager._read(Path(source_map).absolute(), parse_yaml)[0] if source_map else None
     target = catalog_target(catalogs['catalogs'][alias], alias, commit, mapping)
     if lease is not None:
@@ -132,19 +195,25 @@ def _fetch_one(manager, alias, release, source_map, catalogs, commit, report, al
     checkout = source_root / target['repo'].replace('/', '--') / commit
     results = report['results']
 
-    def prepare(root, repo, pin):
+    def prepare(root, repo, pin, *, sparse_paths=None, evidence_pairs=()):
         if lease is not None:
             lease.add_commit(repo, pin)
-        changed = (
-            prepare_git(root, repo, pin)
-            if git_transport == DEFAULT_GIT_TRANSPORT
-            else prepare_git(root, repo, pin, git_transport=git_transport)
+        changed = _call_prepare_git(
+            root,
+            repo,
+            pin,
+            git_transport=git_transport,
+            sparse_paths=sparse_paths,
+            evidence_pairs=evidence_pairs,
         )
         results.append({'path': str(root), 'owner': 'prepared-source', 'action': 'fetch',
                         'status': 'applied' if changed else 'unchanged'})
 
     progress(f"拉取主目录仓库 {target['repo']}@{commit[:8]} ({git_transport})")
-    prepare(checkout, target['repo'], commit)
+    cat_sparse = normalize_sparse_paths(
+        (group_sparse_by_repo or {}).get((target['repo'].lower(), commit), [target['path']])
+    )
+    prepare(checkout, target['repo'], commit, sparse_paths=cat_sparse)
     file = within(checkout, target['path']) / 'catalog.json'
     catalog_bytes = snapshot_read(file)[0]
     value = parse_json(catalog_bytes)
@@ -174,6 +243,8 @@ def _fetch_one(manager, alias, release, source_map, catalogs, commit, report, al
             resolver = CatalogResolver(preview)
             resolver.catalogs = candidate
             queue, seen = list(selected), set()
+            external_batches = {}
+            submodule_items = []
             while queue:
                 ref = queue.pop()
                 if ref in seen:
@@ -186,22 +257,41 @@ def _fetch_one(manager, alias, release, source_map, catalogs, commit, report, al
                 item = catalog['resources'][identifier]
                 require(agent in item['compatibility'], 'Resource lacks the selected agent entry: ' + ref)
                 source = item['source']
-                if source['kind'] in ('external', 'submodule'):
-                    if source['kind'] == 'external':
-                        root = source_root / source['repo'].replace('/', '--') / source['commit']
-                    else:
-                        root = within(directory, source['path'])
-                        rows = git(repository, 'ls-files', '--stage', '--', root.relative_to(repository).as_posix()).decode().splitlines()
-                        require(len(rows) == 1 and rows[0].split()[:2] == ['160000', source['commit']],
-                                'Selected submodule differs from its declared Git pin')
-                    key = str(root), source['repo'], source['commit']
-                    if key not in prepared:
-                        progress(f"准备外部资源源 ({len(prepared) + 1}): {source['repo']}@{source['commit'][:8]}")
-                        prepare(root, source['repo'], source['commit'])
-                        prepared.add(key)
+                if source['kind'] == 'external':
+                    root = source_root / source['repo'].replace('/', '--') / source['commit']
+                    key = (str(root), source['repo'], source['commit'])
+                    batch = external_batches.setdefault(key, {'paths': [], 'evidence': []})
+                    batch['paths'].append(source['path'])
+                    ev_pair = _external_evidence_pair(source, item, agent)
+                    if ev_pair is not None:
+                        batch['evidence'].append(ev_pair)
+                elif source['kind'] == 'submodule':
+                    root = within(directory, source['path'])
+                    rows = git(repository, 'ls-files', '--stage', '--', root.relative_to(repository).as_posix()).decode().splitlines()
+                    require(len(rows) == 1 and rows[0].split()[:2] == ['160000', source['commit']],
+                            'Selected submodule differs from its declared Git pin')
+                    submodule_items.append((str(root), source['repo'], source['commit']))
                 queue.extend(item['requires'].get('resources', []))
+            for (root_str, ext_repo, ext_commit), batch in external_batches.items():
+                sparse = normalize_sparse_paths(batch['paths'])
+                ev_pairs = tuple(sorted(set(batch['evidence'])))
+                key = (root_str, ext_repo, ext_commit, sparse, ev_pairs)
+                if key not in prepared:
+                    progress(f"准备外部资源源 ({len(prepared) + 1}): {ext_repo}@{ext_commit[:8]}")
+                    prepare(Path(root_str), ext_repo, ext_commit, sparse_paths=sparse, evidence_pairs=ev_pairs)
+                    resolver.invalidate_repo(Path(root_str))
+                    prepared.add(key)
+            for root_str, sub_repo, sub_commit in submodule_items:
+                key = (root_str, sub_repo, sub_commit, None)
+                if key not in prepared:
+                    progress(f"准备外部资源源 ({len(prepared) + 1}): {sub_repo}@{sub_commit[:8]}")
+                    prepare(Path(root_str), sub_repo, sub_commit, sparse_paths=None)
+                    resolver.invalidate_repo(Path(root_str))
+                    prepared.add(key)
             progress(f'校验受影响 Profile 与依赖完整性 ({agent})')
-            resolver.resolve(profile, selected=selected, source_only=True)
+            fresh_resolver = CatalogResolver(preview)
+            fresh_resolver.catalogs = candidate
+            fresh_resolver.resolve(profile, selected=selected, source_only=True)
             impacts.append({'profile': path.relative_to(manager.root).as_posix(), 'resources': sorted(selected)})
     with storage_lock(manager.state_root, exclusive=False):
         directory = _private_path(manager.state_root / 'releases' / target['repo'].replace('/', '--') / release)

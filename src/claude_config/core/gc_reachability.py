@@ -5,6 +5,7 @@ Any unreadable, tampered, symlinked, or missing required root fails closed and b
 ALL `sources` and `releases` deletions.
 """
 from datetime import datetime, timezone
+import errno
 import hashlib
 import os
 from pathlib import Path, PurePosixPath
@@ -30,6 +31,7 @@ from .schema import (
     validate_machine_profiles,
     within,
 )
+from .sparse_checkout import build_no_cone_rules
 from .storage_locks import inspect_leases, read_source_marker, read_staging_marker
 
 _COMMIT_RE = re.compile(r'^[0-9a-f]{40}$')
@@ -48,6 +50,7 @@ _ALLOWED_GIT_OBJECTS_INFO_FILES = frozenset(('packs', 'commit-graph'))
 _LOOSE_OBJ_DIR_RE = re.compile(r'^[0-9a-f]{2}$')
 _LOOSE_OBJ_FILE_RE = re.compile(r'^[0-9a-f]{38}$')
 _PACK_FILE_RE = re.compile(r'^(?:pack-[0-9a-f]{40}\.(?:pack|idx|rev|bitmap|mtimes)|multi-pack-index)$')
+_PROMISOR_FILE_RE = re.compile(r'^pack-([0-9a-f]{40})\.promisor$')
 _ALLOWED_GIT_CONFIG_KEYS = frozenset((
     'core.repositoryformatversion',
     'core.filemode',
@@ -60,16 +63,25 @@ _ALLOWED_GIT_CONFIG_KEYS = frozenset((
     'core.fscache',
     'remote.origin.url',
     'remote.origin.fetch',
-    'remote.origin.promisor',
-    'remote.origin.partialclonefilter',
+    'extensions.objectformat',
     'gc.auto',
 ))
+_ALLOWED_SPARSE_LOCAL_CONFIG_KV = {
+    'extensions.worktreeconfig': 'true',
+    'remote.origin.promisor': 'true',
+    'remote.origin.partialclonefilter': 'blob:none',
+}
+_REQUIRED_SPARSE_WORKTREE_KV = {
+    'core.sparsecheckout': 'true',
+    'core.sparsecheckoutcone': 'false',
+}
 DEFAULT_RELEASE_GRACE_DAYS = 7
 
 
-def git_readonly(root, *args, text=True):
+def git_readonly(root, *args, text=True, input=None):
     """Run Git in strict read-only mode so `.git/index` is never refreshed or locked."""
     env = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
+    env['GIT_NO_LAZY_FETCH'] = '1'
     return subprocess.run(
         [
             'git',
@@ -81,6 +93,7 @@ def git_readonly(root, *args, text=True):
             *args,
         ],
         env=env,
+        input=input,
         capture_output=True,
         text=text,
         timeout=20,
@@ -214,7 +227,18 @@ def verify_disposable_checkout(checkout_dir, expected_slug, expected_commit, *, 
     if expected_repo is not None and repo.lower() != expected_repo.lower():
         raise ValueError(f'origin repo ({repo}) disagrees with expected repo ({expected_repo})')
 
-    # Gate 3: Status (--ignored) empty + ls-files -v all uppercase H
+    # Gate 5 (early read): Provenance marker (determines full vs managed sparse mode)
+    marker = read_source_marker(resolved_root)
+    if marker is not None:
+        if marker['repo'].lower() != repo.lower() or marker['commit'].lower() != expected_commit.lower():
+            raise ValueError('source provenance marker disagrees with checkout identity')
+        provenance = 'managed_source_marker'
+        is_sparse = marker.get('checkout_mode') == 'sparse'
+    else:
+        provenance = 'legacy_verified_checkout'
+        is_sparse = False
+
+    # Gate 3: Status (--ignored) empty + ls-files -v (H only for full; H/S for managed sparse)
     st_res = git_readonly(resolved_root, 'status', '--porcelain', '-z', '--untracked-files=all', '--ignored', text=False)
     if st_res.returncode != 0:
         raise ValueError('git status failed')
@@ -240,10 +264,20 @@ def verify_disposable_checkout(checkout_dir, expected_slug, expected_commit, *, 
     ls_v = git_readonly(resolved_root, 'ls-files', '-v', '-z', text=False)
     if ls_v.returncode != 0:
         raise ValueError('git ls-files -v failed')
+    actual_h = set()
+    actual_s = set()
     for entry in ls_v.stdout.split(b'\0'):
         if not entry:
             continue
-        if len(entry) < 3 or entry[:2] != b'H ':
+        if len(entry) < 3 or entry[1:2] != b' ':
+            raise ValueError('malformed git ls-files -v entry')
+        flag = entry[:1]
+        rel = entry[2:].decode('utf-8')
+        if flag == b'H':
+            actual_h.add(rel)
+        elif is_sparse and flag == b'S':
+            actual_s.add(rel)
+        else:
             raise ValueError('index contains hidden flag (skip-worktree / assume-unchanged / non-H)')
 
     # Gate 4: Positive refs & worktree allowlist
@@ -293,6 +327,12 @@ def verify_disposable_checkout(checkout_dir, expected_slug, expected_commit, *, 
                 raise ValueError('checkout reflog references additional local commits')
 
     # Positive allowlist for `.git/` layout & hooks + deterministic metadata fingerprint
+    allowed_top_files = (
+        _ALLOWED_GIT_TOP_FILES | {'config.worktree'} if is_sparse else _ALLOWED_GIT_TOP_FILES
+    )
+    allowed_info_files = (
+        _ALLOWED_GIT_INFO_FILES | {'sparse-checkout'} if is_sparse else _ALLOWED_GIT_INFO_FILES
+    )
     git_meta_entries = []
     for item in sorted(git_dir.iterdir(), key=lambda p: p.name):
         if item.is_symlink():
@@ -302,7 +342,7 @@ def verify_disposable_checkout(checkout_dir, expected_slug, expected_commit, *, 
                 raise ValueError(f'checkout .git contains unexpected directory: {item.name}')
             git_meta_entries.append(['dir', item.name])
         elif item.is_file():
-            if item.name not in _ALLOWED_GIT_TOP_FILES:
+            if item.name not in allowed_top_files:
                 raise ValueError(f'checkout .git contains unexpected file: {item.name}')
             if item.name != 'index':
                 git_meta_entries.append(['file', item.name, _file_sha256(item)])
@@ -325,7 +365,7 @@ def verify_disposable_checkout(checkout_dir, expected_slug, expected_commit, *, 
         for info_item in sorted(info_dir.iterdir(), key=lambda p: p.name):
             if info_item.is_symlink() or not info_item.is_file():
                 raise ValueError(f'checkout .git/info contains non-file entry: {info_item.name}')
-            if info_item.name not in _ALLOWED_GIT_INFO_FILES:
+            if info_item.name not in allowed_info_files:
                 raise ValueError(f'checkout .git/info contains unexpected file: {info_item.name}')
             git_meta_entries.append(['info', info_item.name, _file_sha256(info_item)])
 
@@ -347,16 +387,50 @@ def verify_disposable_checkout(checkout_dir, expected_slug, expected_commit, *, 
             else:
                 raise ValueError(f'checkout .git/logs contains unexpected entry: {log_item.name}')
 
-    # Positive allowlist for `.git/config` local keys (reject custom hooksPath, aliases, user settings, etc.)
+    # Positive allowlist for `.git/config` local keys (strictly tightened; no blanket extensions.*)
     cfg_res = git_readonly(resolved_root, 'config', '--local', '--list', '--null')
     if cfg_res.returncode != 0:
         raise ValueError('git config --local --list failed')
     for raw_cfg in cfg_res.stdout.split('\0'):
         if not raw_cfg:
             continue
-        cfg_key = raw_cfg.split('\n', 1)[0].strip().lower()
-        if cfg_key not in _ALLOWED_GIT_CONFIG_KEYS and not cfg_key.startswith('extensions.'):
-            raise ValueError(f'checkout .git/config contains unexpected local setting: {cfg_key}')
+        if '\n' in raw_cfg:
+            cfg_key, cfg_val = raw_cfg.split('\n', 1)
+        else:
+            cfg_key, cfg_val = raw_cfg, ''
+        cfg_key = cfg_key.strip().lower()
+        cfg_val_norm = cfg_val.strip().lower()
+        if cfg_key in _ALLOWED_GIT_CONFIG_KEYS:
+            continue
+        if is_sparse and cfg_key in _ALLOWED_SPARSE_LOCAL_CONFIG_KV:
+            if cfg_val_norm != _ALLOWED_SPARSE_LOCAL_CONFIG_KV[cfg_key]:
+                raise ValueError(f'checkout .git/config has unexpected value for {cfg_key}: {cfg_val!r}')
+            continue
+        raise ValueError(f'checkout .git/config contains unexpected local setting: {cfg_key}')
+
+    # Strict allowlist for `.git/config.worktree` in sparse mode
+    if is_sparse:
+        wt_cfg_file = git_dir / 'config.worktree'
+        if wt_cfg_file.is_symlink() or not wt_cfg_file.is_file():
+            raise ValueError('sparse checkout is missing regular .git/config.worktree')
+        wt_cfg_res = git_readonly(resolved_root, 'config', '--worktree', '--list', '--null')
+        if wt_cfg_res.returncode != 0:
+            raise ValueError('git config --worktree --list failed')
+        seen_wt_kv = {}
+        for raw_cfg in wt_cfg_res.stdout.split('\0'):
+            if not raw_cfg:
+                continue
+            if '\n' in raw_cfg:
+                k, v = raw_cfg.split('\n', 1)
+            else:
+                k, v = raw_cfg, ''
+            k_norm = k.strip().lower()
+            v_norm = v.strip().lower()
+            if k_norm not in _REQUIRED_SPARSE_WORKTREE_KV or v_norm != _REQUIRED_SPARSE_WORKTREE_KV[k_norm]:
+                raise ValueError(f'sparse checkout .git/config.worktree contains unexpected setting: {k_norm}={v_norm!r}')
+            seen_wt_kv[k_norm] = v_norm
+        if seen_wt_kv != _REQUIRED_SPARSE_WORKTREE_KV:
+            raise ValueError('sparse checkout .git/config.worktree does not match required --no-cone configuration')
 
     # Positive allowlist for `.git/refs/` (no files, no symlinks, only empty heads/tags directories)
     refs_dir = git_dir / 'refs'
@@ -392,7 +466,17 @@ def verify_disposable_checkout(checkout_dir, expected_slug, expected_commit, *, 
                 st = leaf.lstat()
                 if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
                     raise ValueError(f'checkout .git/objects/pack contains non-regular entry: {leaf.name}')
-                if not _PACK_FILE_RE.fullmatch(leaf.name):
+                promisor_m = _PROMISOR_FILE_RE.fullmatch(leaf.name) if is_sparse else None
+                if promisor_m is not None:
+                    pack_sha = promisor_m.group(1)
+                    pair_pack = obj_top / f'pack-{pack_sha}.pack'
+                    pair_idx = obj_top / f'pack-{pack_sha}.idx'
+                    if (
+                        pair_pack.is_symlink() or not pair_pack.is_file()
+                        or pair_idx.is_symlink() or not pair_idx.is_file()
+                    ):
+                        raise ValueError(f'checkout .git/objects/pack/{leaf.name} is missing paired .pack/.idx')
+                elif not _PACK_FILE_RE.fullmatch(leaf.name):
                     raise ValueError(f'checkout .git/objects/pack contains unexpected file: {leaf.name}')
                 git_meta_entries.append(['object', f'pack/{leaf.name}', st.st_size, _file_sha256(leaf)])
         elif obj_top.name == 'info':
@@ -406,8 +490,11 @@ def verify_disposable_checkout(checkout_dir, expected_slug, expected_commit, *, 
         else:
             raise ValueError(f'checkout .git/objects contains unexpected directory: {obj_top.name}')
 
-    # Reject dangling/unreachable local Git objects not reachable from fixed HEAD
-    rev_objs_res = git_readonly(resolved_root, 'rev-list', '--objects', 'HEAD')
+    # Reject dangling/unreachable local Git objects not reachable from fixed HEAD (offline!)
+    if is_sparse:
+        rev_objs_res = git_readonly(resolved_root, 'rev-list', '--objects', '--missing=allow-promisor', 'HEAD')
+    else:
+        rev_objs_res = git_readonly(resolved_root, 'rev-list', '--objects', 'HEAD')
     if rev_objs_res.returncode != 0:
         raise ValueError('git rev-list --objects HEAD failed')
     reachable_oids = {line.split()[0] for line in rev_objs_res.stdout.splitlines() if line.strip()}
@@ -418,16 +505,7 @@ def verify_disposable_checkout(checkout_dir, expected_slug, expected_commit, *, 
     if all_oids - reachable_oids:
         raise ValueError('checkout contains unreachable/dangling local git objects')
 
-    # Gate 5: Provenance marker (managed or legacy verified)
-    marker = read_source_marker(resolved_root)
-    if marker is not None:
-        if marker['repo'].lower() != repo.lower() or marker['commit'].lower() != expected_commit.lower():
-            raise ValueError('source provenance marker disagrees with checkout identity')
-        provenance = 'managed_source_marker'
-    else:
-        provenance = 'legacy_verified_checkout'
-
-    # Gate 6: Full tracked stage + actual disk bytes SHA-256 & Git blob OID check
+    # Gate 6: Full tracked stage + sparse rules/H/S bidirectional verification + disk byte SHA-256 & Git blob OID check
     stage_res = git_readonly(resolved_root, 'ls-files', '--stage', '-z', text=False)
     if stage_res.returncode != 0:
         raise ValueError('git ls-files --stage failed')
@@ -450,6 +528,57 @@ def verify_disposable_checkout(checkout_dir, expected_slug, expected_commit, *, 
         else:
             tracked_regular[rel_posix] = oid
 
+    all_tracked_paths = set(tracked_regular) | set(tracked_symlinks) | tracked_submodules
+    if (actual_h | actual_s) != all_tracked_paths:
+        raise ValueError('git ls-files -v entries disagree with staged index entries')
+
+    if is_sparse:
+        sparse_file = git_dir / 'info' / 'sparse-checkout'
+        if sparse_file.is_symlink() or not sparse_file.is_file():
+            raise ValueError('sparse checkout is missing regular .git/info/sparse-checkout')
+        try:
+            expected_rules = build_no_cone_rules(marker['sparse_paths'], all_tracked_paths)
+        except SchemaError as exc:
+            raise ValueError(f'sparse checkout marker paths invalid for commit tree: {exc}') from exc
+        if sparse_file.read_bytes() != expected_rules:
+            raise ValueError('checkout .git/info/sparse-checkout disagrees with source provenance marker')
+        check_input = b''.join(p.encode('utf-8') + b'\0' for p in sorted(all_tracked_paths))
+        rules_res = git_readonly(
+            resolved_root,
+            'sparse-checkout', 'check-rules', '-z',
+            text=False,
+            input=check_input,
+        )
+        if rules_res.returncode != 0:
+            raise ValueError('git sparse-checkout check-rules failed')
+        expected_h = {p.decode('utf-8') for p in rules_res.stdout.split(b'\0') if p}
+        expected_s = all_tracked_paths - expected_h
+        if actual_h != expected_h or actual_s != expected_s:
+            raise ValueError('sparse checkout index H/S flags disagree with sparse-checkout rules')
+        # Block excluded-path smuggling: NO skip-worktree path may exist on disk!
+        for rel in sorted(actual_s):
+            excluded_path = resolved_root / rel
+            try:
+                os.lstat(excluded_path)
+            except OSError as exc:
+                if exc.errno in (errno.ENOENT, errno.ENOTDIR):
+                    continue
+                raise ValueError(f'cannot verify absence of excluded sparse path: {rel}') from exc
+            raise ValueError(f'excluded sparse path unexpectedly exists on disk: {rel}')
+        expected_regular = {k: v for k, v in tracked_regular.items() if k in actual_h}
+        expected_symlinks = {k: v for k, v in tracked_symlinks.items() if k in actual_h}
+        expected_submodules = tracked_submodules & actual_h
+        allowed_sparse_dirs = set()
+        for rel in actual_h:
+            parts = rel.split('/')
+            for idx in range(1, len(parts)):
+                allowed_sparse_dirs.add('/'.join(parts[:idx]))
+    else:
+        expected_regular = tracked_regular
+        expected_symlinks = tracked_symlinks
+        expected_submodules = tracked_submodules
+        allowed_sparse_dirs = None
+
     disk_entries = []
     seen_regular = set()
     seen_symlinks = set()
@@ -466,21 +595,23 @@ def verify_disposable_checkout(checkout_dir, expected_slug, expected_commit, *, 
             child = parent_path / d
             rel = child.relative_to(resolved_root).as_posix()
             if child.is_symlink():
-                if rel not in tracked_symlinks:
+                if rel not in expected_symlinks:
                     raise ValueError(f'unexpected symlink directory in working tree: {rel}')
                 target_bytes = os.readlink(child).encode('utf-8')
                 blob_oid = hashlib.sha1(f'blob {len(target_bytes)}\0'.encode('ascii') + target_bytes).hexdigest()
-                if blob_oid != tracked_symlinks[rel]:
+                if blob_oid != expected_symlinks[rel]:
                     raise ValueError(f'tracked symlink target differs from Git blob: {rel}')
                 seen_symlinks.add(rel)
                 disk_entries.append(['symlink', rel, hashlib.sha256(target_bytes).hexdigest()])
                 continue
-            if rel in tracked_submodules:
+            if rel in expected_submodules:
                 # Submodule mount point: refuse if populated (could hold unreferenced or modified nested checkout)
                 if any(child.iterdir()):
                     raise ValueError(f'checkout contains populated submodule directory: {rel}')
                 disk_entries.append(['submodule', rel])
                 continue
+            if allowed_sparse_dirs is not None and rel not in allowed_sparse_dirs:
+                raise ValueError(f'unexpected directory in sparse checkout: {rel}')
             kept_dirs.append(d)
         dirs[:] = kept_dirs
 
@@ -489,26 +620,26 @@ def verify_disposable_checkout(checkout_dir, expected_slug, expected_commit, *, 
             rel = item.relative_to(resolved_root).as_posix()
             st = item.lstat()
             if stat.S_ISLNK(st.st_mode):
-                if rel not in tracked_symlinks:
+                if rel not in expected_symlinks:
                     raise ValueError(f'unexpected untracked symlink in working tree: {rel}')
                 target_bytes = os.readlink(item).encode('utf-8')
                 blob_oid = hashlib.sha1(f'blob {len(target_bytes)}\0'.encode('ascii') + target_bytes).hexdigest()
-                if blob_oid != tracked_symlinks[rel]:
+                if blob_oid != expected_symlinks[rel]:
                     raise ValueError(f'tracked symlink target differs from Git blob: {rel}')
                 seen_symlinks.add(rel)
                 disk_entries.append(['symlink', rel, hashlib.sha256(target_bytes).hexdigest()])
             elif stat.S_ISREG(st.st_mode):
-                if rel not in tracked_regular:
+                if rel not in expected_regular:
                     raise ValueError(f'untracked file on disk: {rel}')
                 file_sha, blob_oid = _file_sha256_and_git_blob_oid(item, st.st_size)
-                if blob_oid != tracked_regular[rel]:
+                if blob_oid != expected_regular[rel]:
                     raise ValueError(f'working tree file bytes differ from Git blob: {rel}')
                 seen_regular.add(rel)
                 disk_entries.append(['file', rel, st.st_size, file_sha])
             else:
                 raise ValueError(f'non-regular filesystem entry in working tree: {rel}')
 
-    if seen_regular != set(tracked_regular) or seen_symlinks != set(tracked_symlinks):
+    if seen_regular != set(expected_regular) or seen_symlinks != set(expected_symlinks):
         raise ValueError('working tree is missing tracked files')
 
     disk_entries.sort()

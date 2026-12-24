@@ -464,14 +464,20 @@ class StageBClaudePluginRemoveTests(ResourceFixture):
             preview = json.loads(out.getvalue())
             self.assertTrue(preview['preview_only'])
 
-            # Write with reviewed plan_id
+            # Write with reviewed plan_id (using --format text to verify summary() handles resolution=None!)
             out = io.StringIO()
             with contextlib.redirect_stdout(out):
-                code = plugin_main(['remove', 'tiny', '--agent', 'claude-code', '--write', '--expect-plan-id', preview['plan_id'], '--format', 'json'])
+                code = plugin_main(['remove', 'tiny', '--agent', 'claude-code', '--write', '--expect-plan-id', preview['plan_id'], '--format', 'text'])
             self.assertEqual(code, 0, out.getvalue())
-            applied = json.loads(out.getvalue())
-            self.assertFalse(applied['preview_only'])
+            self.assertIn('延迟回收说明', out.getvalue())
             self.assertNotIn('tiny@test', self.managed()['resources'])
+
+    def test_remove_missing_executable_fails_at_planning_preflight(self):
+        self.install('tiny')
+        self.machine['agents']['claude-code']['binding']['executable'] = str(self.root / 'nonexistent-claude')
+        self.machine_path.write_text(yaml.safe_dump(self.machine))
+        with self.assertRaisesRegex(SchemaError, 'Native installer binary does not exist'):
+            self.service().plan('remove', 'tiny')
 
 
 class StageBResidualsTests(ResourceFixture):

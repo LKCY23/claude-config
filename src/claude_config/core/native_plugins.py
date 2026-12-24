@@ -235,6 +235,8 @@ class PluginOperation:
                 'directories': {str(path): directory_fingerprint(path) for path in self.directories}}
 
     def preflight(self):
+        require(self.definition['executable_snapshot'].get('exists'),
+                'Native installer binary does not exist: ' + self.definition['executable'])
         require(file_fingerprint(self.definition['executable']) == self.definition['executable_snapshot'], 'Native installer binary changed')
         for path in self.paths:
             file_fingerprint(path)

@@ -41,7 +41,7 @@ def summary(report, *, color=False):
             lines.append(f"  {style('计划 ID：', 'muted', color=color)}{style(report['plan_id'], 'cmd', color=color)}")
         if intent.get('source'):
             lines.append(meta_line('固定提交', intent['source']['commit'], color=color))
-        if intent.get('resolution', {}).get('kind') == 'commit':
+        if (intent.get('resolution') or {}).get('kind') == 'commit':
             lines.append(meta_line('来源', '明确指定的 Git 提交；不代表已发布 Release', color=color))
         if intent.get('prepared_sources'):
             lines.append(style('  ! 已准备来源缓存；预览尚未改变 Profile 或插件安装', 'hint', color=color))

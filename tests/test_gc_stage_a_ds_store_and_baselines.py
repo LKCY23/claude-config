@@ -474,6 +474,98 @@ class StageABaselinesGCTests(unittest.TestCase):
             self.assertEqual(rep['results'][0]['durability'], 'sync_failed')
             self.assertFalse(p1.exists())
 
+    def test_stage_a_audit_p1_and_p2_regressions(self):
+        """Stage A Audit P1-1..4 & P2-1: first unlink error != partial; unchanged v1 op; reconciled hint order; deferred overview."""
+        # 1) P1-1: first unlink() raises PermissionError -> 0 deleted, execution.status == 'failed', no false fsync error
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / '.state'
+            p1, _ = _write_baseline_bin(state, b'perm-fail-first')
+            plan = build_gc_plan(state, only=['baselines'])
+            out = io.StringIO()
+            with patch.object(Path, 'unlink', side_effect=PermissionError('denied')), redirect_stdout(out):
+                rc = cli_entry.main([
+                    'gc', '--state-dir', str(state), '--only', 'baselines',
+                    '--write', '--expect-plan-id', plan['plan_id'], '--format', 'json',
+                ])
+            self.assertEqual(rc, 2, out.getvalue())
+            rep = json.loads(out.getvalue())
+            self.assertEqual(rep['execution']['status'], 'failed')
+            self.assertEqual(rep['results'], [])
+            self.assertTrue(p1.is_file())
+
+        # 2) P1-3: valid v1 journal with status='unchanged' managed-baseline op without backup must NOT block baselines GC
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / '.state'
+            b_orphan, _ = _write_baseline_bin(state, b'orphan-with-unchanged-v1')
+            _make_run(
+                state,
+                'ab' * 16,
+                operations=[{
+                    'path': str(state / 'managed' / 'claude-code.json'),
+                    'owner': 'managed-baseline',
+                    'status': 'unchanged',
+                    'before': {'exists': True, 'sha256': '0' * 64, 'mode': 0o600},
+                    'after': {'exists': True, 'sha256': '0' * 64, 'mode': 0o600},
+                }],
+            )
+            plan = build_gc_plan(state, only=['baselines'])
+            self.assertTrue(plan['ready'], plan['blockers'])
+            self.assertEqual(plan['gc']['counts']['delete_baselines'], 1)
+            self.assertTrue(b_orphan.is_file())
+
+        # 3) P1-4: reconciled failed run hint preserved even when missing superseding_run < failed_run lexicographically
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / '.state'
+            _write_baseline_bin(state, b'blocked-by-reconciled-chain')
+            failed_id = 'ff' * 16
+            missing_sup = '00' * 16
+            rdir = _make_run(
+                state,
+                failed_id,
+                status='failed',
+                operations=[{'path': '/tmp/x', 'owner': 'agent-settings', 'status': 'recovery_conflict'}],
+            )
+            j_sha = hashlib.sha256((rdir / 'journal.json').read_bytes()).hexdigest()
+            e_sha = hashlib.sha256((rdir / 'events.jsonl').read_bytes()).hexdigest()
+            rec_dir = state / 'run-reconciliations'
+            rec_dir.mkdir(parents=True)
+            (rec_dir / f'{failed_id}.json').write_text(json.dumps({
+                'schema_version': 1,
+                'kind': 'superseded-run',
+                'run_id': failed_id,
+                'journal_sha256': j_sha,
+                'events_sha256': e_sha,
+                'superseding_run': missing_sup,
+                'proofs': [{'resources': ['demo'], 'native_fingerprint': 'a' * 64}],
+                'outcome': 'preserved_later_verified_management',
+            }), encoding='utf-8')
+            plan = build_gc_plan(state, only=['baselines'])
+            self.assertFalse(plan['ready'])
+            self.assertTrue(
+                any('preserved_later_verified_management' in b['reason'] and failed_id in b['reason'] for b in plan['blockers']),
+                plan['blockers'],
+            )
+
+        # 4) P2-1: deferred baselines when combined with --only trash must set checked=False
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / '.state'
+            _write_baseline_bin(state, b'deferred-orphan')
+            r = _make_run(state, 'cd' * 16)
+            fp, _, sz = directory_content_sha256(r)
+            tx = TrashTransaction(state, '2' * 64, [{
+                'category': 'runs', 'path': str(r), 'relative_path': f'runs/{r.name}', 'logical_bytes': sz, 'fingerprint': fp,
+            }])
+            tx.begin()
+            tx.stage_entry(0)
+            m = json.loads(tx.manifest_path.read_bytes())
+            m['owner'] = _exited_owner()
+            atomic_write(tx.manifest_path, (json.dumps(m, indent=2) + '\n').encode(), 0o600)
+
+            plan = build_gc_plan(state, only=['baselines', 'trash'])
+            self.assertTrue(plan['ready'], plan['blockers'])
+            self.assertFalse(plan['gc']['baselines_overview']['checked'])
+            self.assertTrue(plan['gc']['baselines_overview']['deferred_by_trash'])
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -1007,15 +1007,25 @@ def _inspect_runs(state_root, *, keep_runs, selected, global_root=None):
         if current not in valid_runs:
             # Referenced by reconciliation or pending registry, but absent on disk
             overview['broken_recovery_chains'].append({'from': 'metadata', 'missing_run': current})
+            rec_hints = []
+            for peer_id in sorted(rec_adj.get(current, ())):
+                peer_info = valid_runs.get(peer_id)
+                rec_info = peer_info.get('reconciled') if peer_info else None
+                if isinstance(rec_info, dict) and rec_info.get('outcome') == 'preserved_later_verified_management':
+                    rec_hints.append(
+                        f'（{peer_id} 已完成历史核对 preserved_later_verified_management；'
+                        f'若确认无需保留该历史失败记录，可人工归档 runs/{peer_id} 与 run-reconciliations/{peer_id}.json 后重跑 GC）'
+                    )
+            hint_suffix = ''.join(rec_hints)
             warnings.append({
                 'code': 'broken_recovery_chain',
                 'path': ['gc', 'runs', current],
-                'reason': f'恢复或核对元数据引用的历史运行 {current} 已不在磁盘上（恢复链残缺），已保守阻断 sources 清理。',
+                'reason': f'恢复或核对元数据引用的历史运行 {current} 已不在磁盘上（恢复链残缺），已保守阻断 sources 与 baselines 清理。{hint_suffix}',
             })
             sources_blocked_reasons.append({
                 'code': 'missing_run_dependency_for_reachability',
                 'path': ['gc', 'runs', current],
-                'reason': f'缺失历史运行 {current}，无法完整证明源码可达性，阻断 sources 清理。',
+                'reason': f'缺失历史运行 {current}，无法完整证明源码与资源基线可达性，阻断 sources 与 baselines 清理。{hint_suffix}',
             })
             continue
 
@@ -1249,7 +1259,9 @@ def _plan_baselines_gc(
                 'path': ['gc', 'baselines'],
                 'reason': '存在待收尾的 .gc-trash 事务；本次仅先续删残留事务，完成后再规划新的 baselines 清理。',
             })
+            overview['checked'] = False
             overview['deferred_by_trash'] = True
+            overview['note'] = '存在待收尾的 .gc-trash 事务，已推迟资源基线扫描与清理。'
             return {
                 'actions': [],
                 'targets': [],
@@ -1326,7 +1338,7 @@ def _plan_baselines_gc(
         ops = journal.get('operations', [])
         _scan_strings_for_baselines(ops, reachable_shas)
         for op in ops:
-            if not isinstance(op, dict) or op.get('status') == 'planned':
+            if not isinstance(op, dict) or op.get('status') in ('planned', 'unchanged'):
                 continue
             if not _is_managed_op(op, state_root):
                 continue
@@ -2777,6 +2789,7 @@ def execute_gc_plan(
                         actual=actual_sha,
                         phase='execution',
                     )
+                target.unlink()
                 if res_row is None:
                     res_row = {
                         'path': row['path'],
@@ -2788,7 +2801,6 @@ def execute_gc_plan(
                         'deleted_count': 0,
                     }
                     results.append(res_row)
-                target.unlink()
                 res_row['deleted_count'] += 1
                 plan['gc']['reclaimed_bytes'] += expected_size
                 plan['gc']['executed']['deleted'] += 1

@@ -635,7 +635,12 @@ def outcome_lines(report):
         for row in report_results(report):
             if row['status'] in REQUIRED_RESULT_STATUSES or row in report['recovery']['remaining']:
                 label = '未恢复' if row in report['recovery']['remaining'] else STATUS_LABELS.get(row['status'], row['status'])
-                lines.append(label + '：' + row.get('path', row.get('operation_id', '原生操作')))
+                suffix = (
+                    f"（已删 {row['deleted_count']}/{row['planned_count']} 个）"
+                    if row.get('action') == 'delete_batch' and 'deleted_count' in row and 'planned_count' in row
+                    else ''
+                )
+                lines.append(label + '：' + row.get('path', row.get('operation_id', '原生操作')) + suffix)
             else:
                 owner = row.get('owner', '文件或原生操作')
                 label = '资源 ' + owner.partition(':')[2] if owner.startswith('resource:') else OWNER_LABELS.get(owner, owner)

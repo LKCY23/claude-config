@@ -53,6 +53,7 @@ def reconcile_plan(manager, run):
             require(old_operation.user_config == claude_user_config(manager.entry['binding']).resolve(),
                     'Historical user configuration belongs to another binding')
         definition = deepcopy(row['definition'])
+        definition.pop('mode', None)
         executable = Path(manager.entry['binding']['executable']).resolve()
         definition['executable'], definition['executable_snapshot'] = str(executable), file_fingerprint(executable)
         sources[executable] = definition['executable_snapshot']

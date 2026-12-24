@@ -429,7 +429,7 @@ def _validate_gc_journal(journal, journal_path, *, expected_run_dir=None):
                 require(isinstance(backup, str) and Path(backup).is_absolute(), 'Invalid native backup path')
                 require(Path(backup).parent.resolve() == run_dir_resolved, 'Native recovery backup must belong to this run')
             continue
-        if row.get('action') == 'native_plugin':
+        if row.get('action') in ('native_plugin', 'native_plugin_remove'):
             require(
                 op_status in ('planned', 'unchanged') and isinstance(row.get('path'), str),
                 'Invalid native_plugin marker operation',

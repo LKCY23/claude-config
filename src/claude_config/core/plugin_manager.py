@@ -1,5 +1,6 @@
 """One checked transaction for plugin declaration, version pin and native installation."""
 from copy import deepcopy
+import hashlib
 from pathlib import Path
 import json
 import re
@@ -11,7 +12,7 @@ from .data_repo import check_data_repo_sync_for_paths
 from .deployment_scope import DeploymentScope
 from .merge import fingerprint
 from .native import parse_json, parse_native, parse_yaml, render_native, snapshot_read
-from .native_plugins import PluginOperation
+from .native_plugins import PluginOperation, cache_version, image_fingerprint, image_in_use
 from .plugin_locks import (apply_pin, empty_locks, locator, merge_locks, read_local_pins,
                            read_locks, validate_local_pins, validate_locks)
 from .registrations import claude_user_config
@@ -159,14 +160,18 @@ class PluginManager:
                 'Plugin has no supported native entry for this agent')
         return deepcopy(item), declared
 
-    def operation(self, ref, previous, desired=None):
+    def operation(self, ref, previous, desired=None, *, mode='install', remove_marketplace=False):
         m = self.manager
         executable = Path(m.entry['binding']['executable']).resolve()
         m.sources[executable] = file_fingerprint(executable)
-        return PluginOperation({'agent': m.agent, 'root': str(m.native_path.parent.resolve()),
+        item = {'ref': ref, 'previous': deepcopy(previous), 'desired': deepcopy(desired or previous)}
+        definition = {'agent': m.agent, 'root': str(m.native_path.parent.resolve()),
             'user_config': str(claude_user_config(m.entry['binding']).resolve()), 'executable': str(executable),
-            'executable_snapshot': m.sources[executable],
-            'plugins': [{'ref': ref, 'previous': deepcopy(previous), 'desired': deepcopy(desired or previous)}]})
+            'executable_snapshot': m.sources[executable], 'plugins': [item]}
+        if mode != 'install':
+            definition['mode'] = mode
+            item['remove_marketplace'] = bool(remove_marketplace)
+        return PluginOperation(definition)
 
     def installed(self, ref):
         if self.manager.agent == 'antigravity':
@@ -286,7 +291,7 @@ class PluginManager:
     def plan(self, action, ref, *, version=None, commit=None, enable=False, disabled=False, bindings=None,
              local_only=False, promote=False, also_profiles=None):
         require(action in ('install', 'upgrade', 'enable', 'disable', 'remove', 'unlock'), 'Unknown plugin operation')
-        require(action != 'remove' or self.manager.agent == 'antigravity', 'Unknown plugin operation')
+        require(action != 'remove' or self.manager.agent in ('antigravity', 'claude-code'), 'Unknown plugin operation')
         require(not (version and commit), 'Choose --version or --commit, not both')
         require(not enable or action == 'upgrade', '--enable is only for upgrade')
         require(not disabled or action == 'install', '--disabled is only for install')
@@ -305,12 +310,14 @@ class PluginManager:
         require(not self.state or self.state['profile'] == self.name, 'Complete the Profile switch before managing one plugin')
         ref = self.resolve_ref(ref, registered=action == 'install', include_retained=action == 'remove')
         before, actual = self.installed(ref)
+        candidate = deepcopy(self.profile)
+        if action == 'remove' and self.manager.agent == 'claude-code':
+            return self.remove_claude_code_plan(ref, candidate, before, actual)
         if action not in ('install', 'unlock'):
             require(before is not None and actual['installed'], 'Plugin is not a managed installation; use install or explicit adoption first')
         if before is not None:
             require(actual['installed'] and actual['marketplace'] and all(actual[k] == before[k] for k in ('version', 'image')),
                     'Installed plugin version or content drifted; use the existing conflict/adoption workflow')
-        candidate = deepcopy(self.profile)
         if action == 'remove':
             return self.remove_plan(ref, candidate, before, actual)
         if action == 'unlock':
@@ -493,6 +500,8 @@ class PluginManager:
             candidate.pop('resources', None)
         locks = deepcopy(self.locks)
         locks['plugins'].pop(ref, None)
+        local_pins = deepcopy(self.local_pins)
+        self._remove_local_pin(local_pins, self.name, ref)
         changes = []
         for location, expected in sorted(old['files'].items()):
             path = Path(location)
@@ -519,8 +528,12 @@ class PluginManager:
             require(not unexpected, 'Unknown files appeared in plugin directory after removal was planned')
         report = {
             'ready': True,
-            'checks': [{'name': 'managed_plugin_identity', 'status': 'passed'},
-                       {'name': 'effective_session', 'status': 'not_verified', 'reason': 'Existing sessions may need to reload plugins'}],
+            'checks': [
+                {'name': 'managed_plugin_identity', 'status': 'passed'},
+                {'name': 'effective_session', 'status': 'not_verified', 'reason': 'Existing sessions may need to reload plugins'},
+                {'name': 'storage_reclamation_notice', 'status': 'passed',
+                 'reason': '本次移除生成的执行记录将作为当前 managed 状态的 Tier 0 溯源锚点保留，其 .before 备份会继续保护原 resource-baselines/*.bin 与旧源码缓存以支持 rollback；待后续有新的非空 apply 更新 managed 状态且本次运行滚出 --keep-runs 窗口后，运行 gc --only baselines 与 gc --only sources --include-unreferenced-sources 即可释放空间。'},
+            ],
             'blockers': [], 'decisions': [],
             'activation': [{'resource': ref, 'mode': 'reload_plugins', 'verified': False}],
             'deployment_scope': DeploymentScope(resources=(ref,)).report({ref}, set(), {ref}, set()),
@@ -528,7 +541,249 @@ class PluginManager:
         }
         deployment = FilePlan(changes, sources=m.sources, scopes=[str(m.native_path.resolve())], report=report,
                               directories={plugin_root}, guards=[guard], prepare=False)
-        return self.combine('remove', ref, candidate, locks, deployment, before, None, None)
+        return self.combine('remove', ref, candidate, locks, deployment, before, None, None, local_pins=local_pins)
+
+    def remove_claude_code_plan(self, ref, candidate, before, actual):
+        m = self.manager
+        record = self.state.get('resources', {}).get(ref)
+        require(record is not None and record.get('kind') == 'plugin' and before is not None and actual is not None,
+                'Plugin is not a managed installation; use install or explicit adoption first')
+        for dest, decl in (candidate.get('bindings') or {}).items():
+            for arg in decl.get('args', []):
+                if isinstance(arg, dict) and arg.get('resource') == ref:
+                    raise SchemaError(f'Profile binding {dest} still references plugin {ref}; remove the binding first')
+        for dest, decl in (self.state.get('bindings') or {}).items():
+            for arg in decl.get('args', []):
+                if isinstance(arg, dict) and arg.get('resource') == ref:
+                    raise SchemaError(f'Managed binding {dest} still references plugin {ref}; remove the binding first')
+        is_active = bool(record.get('active', True))
+        if is_active:
+            require(actual['installed'] and actual['marketplace']
+                    and all(actual[k] == before[k] for k in ('version', 'image', 'enabled')),
+                    'Installed plugin version, content, or enabled state drifted; resolve drift before removal')
+        elif actual['installed']:
+            require(actual['marketplace'] and all(actual[k] == before[k] for k in ('version', 'image')),
+                    'Installed plugin version or content drifted; resolve drift before removal')
+        probe_op = self.operation(ref, before)
+        parent = probe_op.cache_parent(before)
+        current_cache = directory_fingerprint(parent)
+        retained = set(before.get('retained_versions', []))
+        allowed_history_dirs = {cache_version('claude-code', pin) for pin in before['history']}
+        if parent.exists():
+            for child in sorted(parent.iterdir()):
+                if child.name in ('__pycache__', '.DS_Store', '.in_use'):
+                    continue
+                require(child.is_dir() and not child.is_symlink(),
+                        'Native plugin cache contains unexpected non-directory or symlink entry')
+                require(child.name not in retained,
+                        'Unowned historical images remain; review native cache cleanup before removing this plugin')
+                require(child.name in allowed_history_dirs,
+                        'Native plugin cache contains unknown version directory: ' + child.name)
+        versions = {name.split('/')[0] for name in current_cache['entries']}
+        require(not versions.intersection(retained),
+                'Unowned historical images remain; review native cache cleanup before removing this plugin')
+        for version in sorted(versions):
+            matching = [pin for pin in before['history'] if cache_version('claude-code', pin) == version]
+            require(len(matching) == 1 and image_fingerprint(parent / version) == before['history'][matching[0]]['image'],
+                    'Historical native plugin image has unknown content')
+            require(not image_in_use(parent / version), 'Plugin image is in use; stop the session before removing')
+        if parent.exists():
+            require(not image_in_use(parent), 'Plugin image is in use; stop the session before removing')
+
+        market = before['marketplace']
+        market_root = Path(before['market_root'])
+        manifest_path = Path(before['manifest'])
+        plugin_name = before['selector'].split('@')[0]
+        expected_market_root = (m.native_path.parent / '.claude-config-resources/marketplaces' / market).resolve()
+        require(market_root.resolve() == expected_market_root
+                and manifest_path.resolve() == (expected_market_root / '.claude-plugin/marketplace.json').resolve(),
+                'Recorded plugin marketplace escapes the bound Claude Code directory')
+
+        siblings = [
+            (other_ref, row)
+            for other_ref, row in self.state.get('resources', {}).items()
+            if other_ref != ref and row.get('native', {}).get('plugin', {}).get('marketplace') == market
+        ]
+        installed_all = probe_op.installed_selectors()
+        same_selector_other_scopes = [
+            row for row in installed_all.get(before['selector'], [])
+            if row.get('scope') != 'user'
+        ]
+        require(not same_selector_other_scopes,
+                'Plugin also has a non-user (project/local) scope installation on this marketplace; remove that scope first')
+        other_installed_on_market = {
+            sel: rows
+            for sel, rows in installed_all.items()
+            if sel.endswith('@' + market)
+            and sel != before['selector']
+        }
+        remove_marketplace = (not siblings) and (not other_installed_on_market)
+
+        manifest_content, manifest_expected = snapshot_read(manifest_path)
+        m.sources[manifest_path] = manifest_expected
+        new_manifest_snapshot = None
+        manifest_change = None
+        if manifest_expected['exists']:
+            require(before['manifest_snapshot'] == manifest_expected,
+                    'Generated marketplace manifest drifted outside managed state')
+            for _, sib_row in siblings:
+                require(sib_row['native']['plugin']['manifest_snapshot'] == manifest_expected,
+                        'Sibling plugin marketplace manifest snapshot disagrees with disk')
+            manifest_doc = parse_json(manifest_content)
+            require(manifest_doc.get('name') == market and isinstance(manifest_doc.get('plugins'), list),
+                    'Invalid generated native marketplace')
+            remaining_entries = [entry for entry in manifest_doc['plugins'] if entry.get('name') != plugin_name]
+            if remove_marketplace:
+                require(not remaining_entries,
+                        'Generated marketplace contains unmanaged plugin entries; cannot remove marketplace')
+                manifest_change = FileChange(manifest_path, b'', 'native-plugin-source', lambda data: None,
+                                             manifest_expected, delete=True)
+            else:
+                updated_doc = deepcopy(manifest_doc)
+                updated_doc['plugins'] = remaining_entries
+                new_manifest_bytes = (json.dumps(updated_doc, indent=2, ensure_ascii=False) + '\n').encode()
+                manifest_mode = manifest_expected.get('mode', 0o600)
+                new_manifest_snapshot = {
+                    'exists': True,
+                    'sha256': hashlib.sha256(new_manifest_bytes).hexdigest(),
+                    'mode': manifest_mode,
+                }
+                manifest_change = FileChange(manifest_path, new_manifest_bytes, 'native-plugin-source',
+                                             parse_json, manifest_expected, manifest_mode)
+        else:
+            require(not is_active and not actual['installed'] and not siblings,
+                    'Generated marketplace manifest is missing')
+
+        other_files = {
+            path
+            for other, row in self.state.get('resources', {}).items()
+            if other != ref
+            for path in row.get('files', {})
+        }
+        require(not other_files.intersection(record.get('files', {})), 'Another managed resource shares plugin files')
+        packages_root = (expected_market_root / 'packages' / plugin_name).resolve()
+        directories = set()
+        if packages_root.exists() or packages_root.is_symlink():
+            pkg_world = directory_fingerprint(packages_root)
+            require(all('sha256' in info for info in pkg_world['entries'].values()),
+                    'Prepared plugin package directory contains symlinks')
+            require(all(str(packages_root / rel) in record['files'] for rel in pkg_world['entries']),
+                    'Unknown files remain in the prepared plugin package directory; remove cannot delete them')
+            directories.add(packages_root)
+
+        changes = []
+        for location, expected in sorted(record.get('files', {}).items()):
+            path = Path(location)
+            require(path.resolve().is_relative_to(packages_root),
+                    'Recorded plugin file escapes prepared packages directory')
+            actual_fp = file_fingerprint(path)
+            m.sources[path] = actual_fp
+            if is_active or actual_fp['exists']:
+                require(actual_fp == expected,
+                        'Prepared plugin file changed since installation; resolve drift before removal')
+            if actual_fp['exists']:
+                changes.append(FileChange(path, b'', 'plugin-remove', lambda data: None, expected, delete=True))
+        if manifest_change is not None:
+            changes.append(manifest_change)
+
+        candidate.get('resources', {}).get('plugins', {}).pop(ref, None)
+        if candidate.get('resources', {}).get('plugins') == {}:
+            candidate['resources'].pop('plugins', None)
+        if candidate.get('resources') == {}:
+            candidate.pop('resources', None)
+        locks = deepcopy(self.locks)
+        locks['plugins'].pop(ref, None)
+        local_pins = deepcopy(self.local_pins)
+        self._remove_local_pin(local_pins, self.name, ref)
+
+        state = deepcopy(self.state)
+        del state['resources'][ref]
+        if new_manifest_snapshot is not None:
+            for sib_ref, _ in siblings:
+                state['resources'][sib_ref]['native']['plugin']['manifest_snapshot'] = deepcopy(new_manifest_snapshot)
+        changes.append(FileChange(
+            m.state_path,
+            (json.dumps(state, indent=2, ensure_ascii=False) + '\n').encode(),
+            'managed-baseline',
+            lambda raw: m._validate_state(parse_json(raw)),
+            self.state_expected,
+        ))
+
+        remove_op = self.operation(ref, before, mode='remove', remove_marketplace=remove_marketplace)
+        needs_native = not remove_op.unchanged()
+        native_operations = []
+        if needs_native:
+            for path in remove_op.paths:
+                _, snap = snapshot_read(path)
+                require(path not in m.sources or m.sources[path] == snap, 'Native metadata changed during planning')
+                m.sources[path] = snap
+            directories.update(remove_op.directories)
+            native_operations.append(remove_op)
+
+        def guard():
+            if packages_root.exists() or packages_root.is_symlink():
+                world_now = directory_fingerprint(packages_root)
+                unexpected = [rel for rel in world_now['entries'] if str(packages_root / rel) not in record['files']]
+                require(not unexpected, 'Unknown files appeared in prepared plugin package directory after removal was planned')
+            observed_installed = remove_op.installed_selectors()
+            observed_same_other = [
+                row for row in observed_installed.get(before['selector'], [])
+                if row.get('scope') != 'user'
+            ]
+            require(not observed_same_other,
+                    'A non-user scope installation appeared for this plugin after removal was planned')
+            observed_other = {
+                sel: rows
+                for sel, rows in observed_installed.items()
+                if sel.endswith('@' + market)
+                and sel != before['selector']
+            }
+            require(observed_other == other_installed_on_market,
+                    'Installed plugins on this marketplace changed after removal was planned')
+            if not needs_native:
+                require(remove_op.unchanged(), 'Native plugin state changed after removal was planned')
+
+        report = {
+            'ready': True,
+            'checks': [
+                {'name': 'managed_plugin_identity', 'status': 'passed'},
+                {'name': 'effective_session', 'status': 'not_verified', 'reason': 'Existing sessions may need to reload plugins'},
+                {'name': 'storage_reclamation_notice', 'status': 'passed',
+                 'reason': '本次移除生成的执行记录将作为当前 managed 状态的 Tier 0 溯源锚点保留，其 .before 备份会继续保护原 resource-baselines/*.bin 与旧源码缓存以支持 rollback；待后续有新的非空 apply 更新 managed 状态且本次运行滚出 --keep-runs 窗口后，运行 gc --only baselines 与 gc --only sources --include-unreferenced-sources 即可释放空间。'},
+            ],
+            'blockers': [],
+            'decisions': [],
+            'activation': [{'resource': ref, 'mode': 'reload_plugins', 'verified': False}],
+            'deployment_scope': DeploymentScope(resources=(ref,)).report({ref}, set(), {ref}, set()),
+            'plan_id': fingerprint({
+                'action': 'remove',
+                'agent': 'claude-code',
+                'ref': ref,
+                'state': self.state_expected,
+                'manifest': manifest_expected,
+                'remove_marketplace': remove_marketplace,
+                'needs_native': needs_native,
+            }),
+        }
+        # Put PluginOperation(mode='remove') at native_index=0 (BEFORE all FileChange
+        # deletions of packages/, marketplace.json, managed/*.json and declarations) so
+        # reversed rollback restores files first and reinstalls the native plugin last.
+        deployment = FilePlan(
+            changes,
+            sources=m.sources,
+            scopes=[str(m.native_path.resolve())],
+            report=report,
+            directories=directories,
+            native_operations=native_operations,
+            native_index=0,
+            guards=[guard],
+            prepare=False,
+        )
+        before_summary = {
+            'version': before['version'],
+            'enabled': actual['enabled'] if actual['installed'] else before['enabled'],
+        }
+        return self.combine('remove', ref, candidate, locks, deployment, before_summary, None, None, local_pins=local_pins)
 
     def combine(self, action, ref, candidate, locks, deployment, before, version, enabled,
                 *, local_pins=None, effective_locks=None, pin_scope=None, extra_locks=None):

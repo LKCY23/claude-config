@@ -42,7 +42,7 @@ def main(argv=None):
                     from .core.native_plugins import PluginOperation
                     current = PluginOperation(op['definition']).world()
                     before, after = op['before'], op.get('after')
-                elif op.get('action') == 'native_plugin' or op['status'] in ('planned', 'unchanged'):
+                elif op.get('action') in ('native_plugin', 'native_plugin_remove') or op['status'] in ('planned', 'unchanged'):
                     continue
                 else:
                     current = file_fingerprint(op['path'])

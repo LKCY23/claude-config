@@ -299,7 +299,9 @@ class FilePlan:
              'action': 'delete' if change.delete else 'write',
              'status': 'unchanged' if self._unchanged(change, self.paths[change.path]['file'], content_sha256=digest) else 'planned'}
             for change, digest in zip(self.changes, self._content_digests)]
-        self.report['results'] += [{'path': str(op.root), 'owner': 'native-plugins', 'action': 'native_plugin', 'status': 'unchanged' if self._native_unchanged(op) else 'planned'} for op in self.native_operations]
+        self.report['results'] += [{'path': str(op.root), 'owner': 'native-plugins',
+                                    'action': 'native_plugin_remove' if getattr(op, 'mode', 'install') == 'remove' else 'native_plugin',
+                                    'status': 'unchanged' if self._native_unchanged(op) else 'planned'} for op in self.native_operations]
         progress(f'{progress_label}完成：{len(self.changes)} 项')
 
     def _validate_all(self):
@@ -407,7 +409,8 @@ class FilePlan:
                         change.preflight()
                         if getattr(change, 'unchanged', lambda: False)() and not hasattr(change, 'original'):
                             journal['operations'].append({'step': index, 'path': str(change.root), 'owner': 'native-plugins',
-                                                          'action': 'native_plugin', 'status': 'unchanged'})
+                                                          'action': 'native_plugin_remove' if getattr(change, 'mode', 'install') == 'remove' else 'native_plugin',
+                                                          'status': 'unchanged'})
                             continue
                         row = change.capture(run_dir, index)
                         row['step'] = index

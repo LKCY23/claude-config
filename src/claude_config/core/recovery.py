@@ -48,10 +48,20 @@ def _preserve_native_metadata(operation, row, current, after_file, sources):
     operation.accept_effects(row, user_document=parse_json(evidence))
     for item in operation.plugins:
         actual = operation.native(item['desired'])
-        choices = [item['desired']] + ([item['previous']] if item['previous'] else [])
-        require(actual['installed'] and actual['marketplace'] and any(
-            all(actual[k] == pin[k] for k in ('version', 'image', 'enabled')) for pin in choices),
-            'Metadata preservation cannot accept an unknown plugin image or state')
+        if operation.mode == 'remove':
+            prior = operation.prior_receipt(row, item['desired'])
+            if actual['installed']:
+                require(prior is not None and actual['marketplace']
+                        and all(actual[k] == prior[k] for k in ('version', 'image', 'enabled')),
+                        'Metadata preservation cannot accept an unknown plugin image or state')
+            elif item.get('remove_marketplace'):
+                require(not actual['marketplace'],
+                        'Metadata preservation cannot accept an unexpected marketplace state')
+        else:
+            choices = [item['desired']] + ([item['previous']] if item['previous'] else [])
+            require(actual['installed'] and actual['marketplace'] and any(
+                all(actual[k] == pin[k] for k in ('version', 'image', 'enabled')) for pin in choices),
+                'Metadata preservation cannot accept an unknown plugin image or state')
     rebased = deepcopy(row)
     for phase in ('before', 'after'):
         rebased[phase]['files'][user] = deepcopy(current['files'][user])
@@ -87,7 +97,7 @@ def rollback_plan(manager, run, *, preserve_native_metadata_after=None):
     native_operations, steps, virtual = [], [], {}
     seen = set()
     for row in reversed(journal['operations']):
-        if row.get('action') == 'native_plugin' and row.get('status') == 'unchanged':
+        if row.get('action') in ('native_plugin', 'native_plugin_remove') and row.get('status') == 'unchanged':
             continue
         if row.get('kind') == 'native-plugin':
             require(not hasattr(manager, 'app'), 'App recovery cannot operate native Agent plugins')

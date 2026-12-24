@@ -6,6 +6,7 @@ planner remains the authority for decisions, fingerprints and recovery evidence.
 from copy import deepcopy
 from collections import Counter
 from datetime import datetime, timezone
+import gzip
 import json
 import os
 from pathlib import Path
@@ -13,8 +14,12 @@ import re
 import shlex
 import uuid
 
+from .diagnostics import format_bytes
 from .merge import redact, same
 from .transaction import atomic_write, ignore_local_state
+
+MAX_REPORT_DECOMPRESS_BYTES = 64 * 1024 * 1024  # 64 MiB
+_REPORT_ID_RE = re.compile(r'^[0-9a-f]{32}$')
 
 
 LABELS = {'claude-code': 'Claude Code', 'codex': 'Codex', 'antigravity': 'Antigravity',
@@ -72,7 +77,11 @@ OWNER_LABELS = {'framework-install': '框架文件', 'resource-baseline': '资�
                 'profile-data-install': 'Profile 与来源目录', 'retire-legacy-declaration': '旧配置声明',
                 'native-plugin-source': '插件来源清单', 'agent-settings': 'Agent 配置',
                 'app-preferences': 'App 偏好', 'native-plugins': '原生插件操作',
-                'prepared-source': '固定来源目录', 'release-record': '基线发布记录'}
+                'prepared-source': '固定来源目录', 'release-record': '基线发布记录',
+                'gc:reports': '历史报告清理', 'gc:runs': '历史运行清理',
+                'gc:gc_trash': '残留事务垃圾清理',
+                'gc:sources': '源码缓存清理', 'gc:releases': '发布记录清理'}
+ACTION_LABELS.update({'compress': '无损压缩', 'resume_purge': '续删事务垃圾'})
 STATUS_LABELS = {'passed': '通过', 'blocked': '不通过', 'failed': '失败',
                  'not_verified': '未验证', 'skipped': '未检查', 'warning': '警告',
                  'applied': '已修改', 'unchanged': '无变化', 'planned': '待执行',
@@ -206,6 +215,114 @@ def _recovery(raw, results, error):
             'remaining': unresolved if error else []}
 
 
+def report_results(report):
+    """Canonical reader for per-item results across deduplicated and legacy v1 reports."""
+    rows = report.get('results')
+    if isinstance(rows, list) and rows:
+        return rows
+    execution = report.get('execution') or {}
+    legacy = execution.get('results')
+    if isinstance(legacy, list):
+        return legacy
+    return rows if isinstance(rows, list) else []
+
+
+def _summarize_results(results):
+    counts = Counter(row.get('status', 'unknown') for row in results)
+    by_owner = {}
+    for row in results:
+        owner = row.get('owner', 'unknown')
+        status = row.get('status', 'unknown')
+        bucket = by_owner.setdefault(owner, {})
+        bucket[status] = bucket.get(status, 0) + 1
+    return dict(counts), by_owner
+
+
+def public_report_v1(report, *, loaded_path=None):
+    """Ensure a report conforms to the public v1 JSON contract (including replay from deduplicated/gzipped storage)."""
+    out = deepcopy(report)
+    rows = report_results(out)
+    out['results'] = rows
+    execution = out.get('execution')
+    if isinstance(execution, dict):
+        execution.pop('results_deduplicated', None)
+        if 'results' not in execution:
+            execution['results'] = deepcopy(rows)
+        if 'result_counts' not in execution or 'by_owner' not in execution:
+            counts, by_owner = _summarize_results(rows)
+            execution.setdefault('result_counts', counts)
+            execution.setdefault('by_owner', by_owner)
+    if loaded_path is not None:
+        artifacts = out.get('artifacts')
+        if isinstance(artifacts, dict):
+            path_str = str(Path(loaded_path).resolve())
+            artifacts['json_path'] = path_str
+            if path_str.endswith('.gz'):
+                artifacts['compressed'] = True
+    return out
+
+
+def report_id_from_path(path):
+    """Extract a 32-hex report_id from '<id>.json' or '<id>.json.gz', else None."""
+    name = Path(path).name.lower()
+    if name.endswith('.json.gz'):
+        stem = name[:-8]
+    elif name.endswith('.json'):
+        stem = name[:-5]
+    else:
+        return None
+    return stem if _REPORT_ID_RE.fullmatch(stem) else None
+
+
+def list_report_files(reports_dir):
+    """List saved report files deduplicated by report_id (preferring .json over .json.gz), newest first."""
+    reports_dir = Path(reports_dir)
+    if not reports_dir.is_dir() or reports_dir.is_symlink():
+        return []
+    by_id = {}
+    for entry in reports_dir.iterdir():
+        if entry.is_symlink() or not entry.is_file():
+            continue
+        rid = report_id_from_path(entry)
+        if rid is None:
+            continue
+        existing = by_id.get(rid)
+        if existing is None:
+            by_id[rid] = entry
+        elif existing.name.endswith('.json.gz') and entry.name.endswith('.json'):
+            by_id[rid] = entry
+    items = []
+    for rid, path in by_id.items():
+        try:
+            mtime_ns = path.lstat().st_mtime_ns
+        except OSError:
+            continue
+        items.append((mtime_ns, rid, path))
+    items.sort(key=lambda row: (row[0], row[1]), reverse=True)
+    return [row[2] for row in items]
+
+
+def read_report_bytes(path, *, max_bytes=MAX_REPORT_DECOMPRESS_BYTES):
+    """Read raw JSON bytes from a .json or .json.gz report, rejecting symlinks and oversized payloads."""
+    path = Path(path)
+    if path.is_symlink() or not path.is_file():
+        raise ValueError('Report file is missing or is a symlink')
+    if path.name.lower().endswith('.json.gz'):
+        chunks = []
+        total = 0
+        with gzip.open(path, 'rb') as stream:
+            while True:
+                chunk = stream.read(min(65536, max_bytes - total + 1))
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_bytes:
+                    raise ValueError(f'Compressed report exceeds safe decompression limit ({max_bytes} bytes)')
+                chunks.append(chunk)
+        return b''.join(chunks)
+    return path.read_bytes()
+
+
 def _logical_changes(changes):
     packages = set()
     settings = 0
@@ -275,7 +392,7 @@ def build_report(raw, *, operation, preview_only=True, manager=None, context=Non
              'checked': [row['id'] for row in checks],
              'unverified': [row for row in checks if row['status'] in ('not_verified', 'skipped')],
              'note': '只检查本次选定配置与资源；未验证会话、账号或资源业务效果。'}
-    results = [{key: row[key] for key in ('path', 'owner', 'action', 'status', 'operation_id', 'kind') if key in row}
+    results = [{key: row[key] for key in ('path', 'owner', 'action', 'status', 'operation_id', 'kind', 'durability') if key in row}
                for row in report.get('results', [])]
     machine = manager.machine if manager else {}
     target = {'machine_id': machine.get('machine_id') or context.get('machine_id'), 'machine_file': context.get('machine_file'),
@@ -305,12 +422,14 @@ def build_report(raw, *, operation, preview_only=True, manager=None, context=Non
     state = 'preview' if preview_only else 'partial' if error and attempted else 'failed' if error else 'completed' if execution_started else 'unchanged'
     if execution_started and not error and all(row['status'] == 'unchanged' for row in results):
         state = 'unchanged'
+    result_counts, results_by_owner = _summarize_results(results)
     report.update(targets=[public_value(target)], scope=scope, changes=changes, conflicts=conflicts,
                   fingerprints={'values': report.get('snapshots', {}), 'files': report.get('file_snapshots', {}),
                                 'directories': report.get('directory_snapshots', {})},
                   results=results, readiness={'operation_ready': ready, 'deployment_ready': deployment,
                                               'deployment_blockers': report.get('deployment_blockers', blockers if deployment is False else [])},
-                  execution={'status': state, 'started': execution_started, 'results': results},
+                  execution={'status': state, 'started': execution_started, 'results': results,
+                             'result_counts': result_counts, 'by_owner': results_by_owner},
                   recovery=_recovery(report, results, error), errors=[public_value(error)] if error else [],
                   artifacts={'saved': False, 'json_path': None, 'review_directories': []},
                   ready=ready,
@@ -336,7 +455,7 @@ def build_report(raw, *, operation, preview_only=True, manager=None, context=Non
 
 
 def save_report(report, state_root):
-    """Save once; persistence errors must not erase successful business results."""
+    """Save once; deduplicate execution.results on disk while preserving in-memory v1 report."""
     try:
         root = Path(state_root).absolute()
         root = _private_path(root)
@@ -347,7 +466,12 @@ def save_report(report, state_root):
             raise ValueError('Invalid report identity')
         path = directory / (identifier + '.json')
         report['artifacts'].update(saved=True, json_path=str(path))
-        atomic_write(path, (encode_json(report) + '\n').encode(), 0o600)
+        persisted = deepcopy(report)
+        persisted_exec = persisted.get('execution')
+        if isinstance(persisted_exec, dict) and 'results' in persisted_exec:
+            persisted_exec.pop('results', None)
+            persisted_exec['results_deduplicated'] = True
+        atomic_write(path, (encode_json(persisted) + '\n').encode(), 0o600)
     except (OSError, ValueError, TypeError) as exc:
         report['artifacts'].update(saved=False, json_path=None, error_type=type(exc).__name__)
         report['errors'].append({'code': 'report_save_failed', 'phase': 'report', 'error_type': type(exc).__name__,
@@ -471,6 +595,22 @@ def outcome_lines(report):
             lines = ['资源基线选择已更新；尚未部署原生配置。' if execution['status'] != 'unchanged' else '资源基线选择无变化；尚未部署原生配置。']
         elif report['operation'] == 'export':
             lines = ['Profile 导出更新完成；未修改原生配置。' if execution['status'] != 'unchanged' else 'Profile 无变化；未修改原生配置。']
+        elif report['operation'] == 'gc':
+            gc_info = report.get('gc') or {}
+            reclaimed = gc_info.get('reclaimed_bytes', 0)
+            executed = gc_info.get('executed') or {}
+            total_ops = executed.get('deleted', 0) + executed.get('compressed', 0) + executed.get('resumed_purges', 0)
+            if execution['status'] == 'unchanged' or total_ops == 0:
+                lines = ['清理完成，当前无需删除或压缩项目。']
+            else:
+                parts = []
+                if executed.get('deleted', 0):
+                    parts.append(f"删除 {executed['deleted']} 项")
+                if executed.get('compressed', 0):
+                    parts.append(f"压缩 {executed['compressed']} 项")
+                if executed.get('resumed_purges', 0):
+                    parts.append(f"续删残留事务 {executed['resumed_purges']} 项")
+                lines = [f"清理完成：{'，'.join(parts)}，释放 {format_bytes(reclaimed)}。"]
         else:
             lines = ['执行完成，未发生配置变化。' if execution['status'] == 'unchanged' else f"执行完成，修改 {report['summary']['applied']} 个文件或原生操作。"]
     elif report['status'] == 'blocked':
@@ -487,7 +627,7 @@ def outcome_lines(report):
         lines.append('恢复日志：' + report['recovery']['journal'])
     if execution['started']:
         grouped = Counter()
-        for row in execution['results']:
+        for row in report_results(report):
             if row['status'] in REQUIRED_RESULT_STATUSES or row in report['recovery']['remaining']:
                 label = '未恢复' if row in report['recovery']['remaining'] else STATUS_LABELS.get(row['status'], row['status'])
                 lines.append(label + '：' + row.get('path', row.get('operation_id', '原生操作')))
@@ -565,8 +705,72 @@ def report_sections(report, *, compact=False):
         sections.append(('App 运行实例（不等同配置验收）', [json.dumps(report['app_processes'], ensure_ascii=False)], False))
     if report.get('agent_processes'):
         sections.append(('Agent 运行进程（只读观察）', [json.dumps(report['agent_processes'], ensure_ascii=False)], False))
+    if report.get('gc'):
+        gc_info = report['gc']
+        counts = gc_info.get('counts') or {}
+        policy = gc_info.get('policy') or {}
+        only_list = policy.get('only') or []
+        gc_lines = [
+            f"计划 ID：{report.get('plan_id') or '-'}",
+            f"清理范围：{', '.join(only_list) if only_list else '默认'}",
+            f"报告清理计划：删除 {counts.get('delete_reports', counts.get('delete', 0))} 项，压缩 {counts.get('compress', 0)} 项（待压缩 {format_bytes(gc_info.get('compress_input_bytes', 0))}），保留 {counts.get('kept_reports', 0)} 份。",
+        ]
+        runs_ov = gc_info.get('runs_overview') or {}
+        closure_cnt = len(runs_ov.get('protected_by_closure', []))
+        gc_lines.append(
+            f"历史运行（runs）：共 {runs_ov.get('total', 0)} 个（计划删除 {counts.get('delete_runs', 0)}，保留 {counts.get('retained_runs', runs_ov.get('retained', 0))}，传递闭包保护 {closure_cnt}，非终态 {len(runs_ov.get('non_terminal', []))}，异常 {len(runs_ov.get('corrupt', []))}）"
+        )
+        for item in runs_ov.get('non_terminal', []):
+            gc_lines.append(
+                f"  需排查 run：{item['run_id']}（status={item['status']}, process={item['process']}）→ {item['hint']}"
+            )
+        if counts.get('resume_purge', 0):
+            gc_lines.append(
+                f"残留事务垃圾（.gc-trash）：计划续删 {counts['resume_purge']} 个事务（预计释放 {format_bytes(gc_info.get('resume_purge_bytes', 0))}）。"
+            )
+        gc_lines.append(f"预计释放总计：{format_bytes(gc_info.get('estimated_delete_bytes', 0) + gc_info.get('resume_purge_bytes', 0))}")
+        src_ov = gc_info.get('sources_overview') or {}
+        if src_ov.get('checked'):
+            gc_lines.append(
+                f"源码与发布缓存（sources/releases）：检查 {src_ov.get('checkouts', 0)} 个 checkout"
+                f"（计划删除源码 {counts.get('delete_sources', 0)}、发布记录 {counts.get('delete_releases', 0)}，"
+                f"脏/异常保护 {src_ov.get('dirty_or_invalid', 0)}，活跃租约 {src_ov.get('active_leases', 0)}，"
+                f"宽限租约 {src_ov.get('preview_leases', 0)}）· {src_ov.get('note', '')}"
+            )
+            for dirty in src_ov.get('dirty_or_invalid_details', [])[:5]:
+                gc_lines.append(f"  受保护源码：{dirty['relative_path']}（{dirty['reason']}）")
+        elif src_ov.get('note'):
+            gc_lines.append(f"源码缓存（sources）：{src_ov['note']}")
+        for tx in gc_info.get('trash_transactions', []):
+            if tx.get('status') != 'completed' and tx.get('manifest_path'):
+                gc_lines.append(f"未完成事务清单：{tx['manifest_path']}（状态：{tx.get('status')}）")
+        sections.append(('GC 清理计划概况', gc_lines, True))
     if report.get('storage'):
-        sections.append(('本机状态保留分类（不会自动删除）', [json.dumps(report['storage'], ensure_ascii=False)], False))
+        storage = report['storage']
+        lines = [
+            f"目录：{storage.get('root', '-')}",
+            f"总计：{format_bytes(storage.get('total_logical_bytes', 0))}（{storage.get('total_files', 0)} 个文件）；自动删除：关闭",
+        ]
+        for row in storage.get('categories', []):
+            lines.append(
+                f"{row['category']}：{format_bytes(row['logical_bytes'])}（{row['files']} 个文件）· {row['retention']}"
+            )
+        details = storage.get('other_directory_details') or []
+        if details:
+            lines.append('未分类目录（GC 永不自动删除，请人工确认）：')
+            for item in details:
+                stale_tag = f" [⚠ 超过30天未动（{item['age_days']}天）· 建议人工核对后手动清理]" if item.get('stale') else f"（{item.get('age_days', 0)}天前）"
+                lines.append(
+                    f"  {item['name']}：{format_bytes(item['logical_bytes'])}（{item['files']} 个文件）{stale_tag}"
+                )
+        elif storage.get('other_directories'):
+            lines.append('未分类目录：' + '、'.join(storage['other_directories']))
+        pending_trash = storage.get('pending_gc_trash') or []
+        if pending_trash:
+            lines.append('待收尾 GC 事务目录（运行 claude-config gc 审阅并继续清理）：')
+            for item in pending_trash:
+                lines.append(f"  .gc-trash/{item['name']}：{format_bytes(item['logical_bytes'])}（{item['files']} 个文件）")
+        sections.append(('本机状态保留分类（不会自动删除）', lines, False))
     inventory = report.get('migration_inventory')
     if inventory:
         sections.append(('迁移输入分类', [row['section'] + ' → ' + ROUTE_LABELS.get(row['route'], row['route']) for row in inventory['manifest_sections']], False))
@@ -662,12 +866,11 @@ def explain_plan_stale(state_root, expected_plan_id, current_report):
     reports_dir = Path(state_root) / 'reports'
     previous = None
     if reports_dir.is_dir() and re.fullmatch(r'[0-9a-f]{8,64}', token):
-        files = [p for p in reports_dir.glob('*.json') if p.is_file() and not p.is_symlink()]
-        files.sort(key=lambda item: (item.stat().st_mtime_ns, item.name), reverse=True)
+        files = list_report_files(reports_dir)
         for path in files[:50]:
             try:
-                loaded = json.loads(path.read_text(encoding='utf-8'))
-            except (OSError, ValueError, UnicodeError):
+                loaded = json.loads(read_report_bytes(path).decode('utf-8'))
+            except (OSError, ValueError, UnicodeError, gzip.BadGzipFile):
                 continue
             if isinstance(loaded, dict) and isinstance(loaded.get('plan_id'), str):
                 if loaded['plan_id'].lower().startswith(token):
@@ -774,6 +977,44 @@ def next_steps_lines(report):
         selector_text = (' ' + ' '.join(selectors)) if selectors else ''
         short_id = report['plan_id'][:12]
         lines.append(f"下一步执行：claude-config apply {target_flag}{selector_text} --expect-plan-id {short_id}")
+    if report.get('operation') == 'gc':
+        gc_info = report.get('gc') or {}
+        cli_target = gc_info.get('cli_target') or {}
+        target_args = []
+        if cli_target.get('state_dir'):
+            target_args += ['--state-dir', cli_target['state_dir']]
+        if cli_target.get('machine'):
+            target_args += ['--machine', cli_target['machine']]
+        if cli_target.get('config_dir'):
+            target_args += ['--config-dir', cli_target['config_dir']]
+        unfinished_tx = [
+            tx for tx in gc_info.get('trash_transactions', [])
+            if tx.get('status') != 'completed' and tx.get('manifest_path')
+        ]
+        if unfinished_tx:
+            lines.append('下一步继续清理未完成 GC 事务：' + shlex.join(['claude-config', 'gc', *target_args, '--only', 'trash']))
+        elif report.get('ready') and report.get('preview_only', True) and report.get('plan_id') and gc_info.get('actions'):
+            policy = gc_info.get('policy') or {}
+            cmd_parts = ['claude-config', 'gc', *target_args]
+            only_cats = sorted(policy.get('only') or [])
+            default_only = sorted(['reports', 'runs', 'trash'] + (['sources'] if policy.get('include_unreferenced_sources') else []))
+            if only_cats and only_cats != default_only:
+                for cat in only_cats:
+                    cmd_parts += ['--only', cat]
+            if policy.get('keep_reports') != 20:
+                cmd_parts += ['--keep-reports', str(policy['keep_reports'])]
+            if policy.get('max_report_age_days') != 14:
+                cmd_parts += ['--max-report-age-days', str(policy['max_report_age_days'])]
+            if policy.get('compress_reports'):
+                cmd_parts.append('--compress-reports')
+            if policy.get('keep_runs') != 10:
+                cmd_parts += ['--keep-runs', str(policy['keep_runs'])]
+            if policy.get('include_unreferenced_sources'):
+                cmd_parts.append('--include-unreferenced-sources')
+            if policy.get('keep_releases') not in (None, 2):
+                cmd_parts += ['--keep-releases', str(policy['keep_releases'])]
+            cmd_parts += ['--write', '--expect-plan-id', report['plan_id'][:12]]
+            lines.append('下一步执行：' + shlex.join(cmd_parts))
     return lines
 
 
@@ -925,7 +1166,11 @@ def render_text(report, *, brief=False, verbose=False, color=False):
             continue
         title_role = 'error' if (title.startswith('错误：') or title in conflict_titles or title in blocker_titles) else 'heading'
         rows += [('', None), (title, title_role)]
-        rows += [('  ' + line, None) for line in body if not (title.startswith('文件变更：') and line.startswith('文件与变更范围：'))]
+        for line in body:
+            if title.startswith('文件变更：') and line.startswith('文件与变更范围：'):
+                continue
+            line_role = 'error' if '[⚠ 超过30天未动' in line else None
+            rows.append(('  ' + line, line_role))
     hints = next_steps_lines(report)
     if hints:
         rows.append(('', None))

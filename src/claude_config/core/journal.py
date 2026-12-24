@@ -9,15 +9,20 @@ import socket
 import subprocess
 
 
+_MAX_PID = 0x7FFFFFFF
+
+
 def encoded(value):
     return json.dumps(value, sort_keys=True, separators=(',', ':'), ensure_ascii=False).encode()
 
 
 def process_identity(pid=None):
     pid = os.getpid() if pid is None else pid
+    if type(pid) is not int or pid <= 0 or pid > _MAX_PID:
+        return None
     try:
         os.kill(pid, 0)
-    except ProcessLookupError:
+    except (ProcessLookupError, OverflowError):
         return None
     except PermissionError:
         return {'pid': pid, 'start': None}
@@ -33,10 +38,40 @@ def process_identity(pid=None):
     return {'pid': pid, 'start': start}
 
 
+def current_owner(pid=None):
+    """Return process ownership identity including host for journal, leases, and GC manifests."""
+    identity = process_identity(pid)
+    if identity is None:
+        return None
+    return {**identity, 'host': socket.gethostname()}
+
+
+def validate_owner(owner):
+    """Strictly validate an execution owner object (host, bounded pid, optional start)."""
+    if not isinstance(owner, dict):
+        raise ValueError('Execution owner must be a JSON object')
+    extra = set(owner) - {'host', 'pid', 'start'}
+    if extra:
+        raise ValueError(f'Unexpected execution owner keys: {", ".join(sorted(extra))}')
+    host = owner.get('host')
+    if not isinstance(host, str) or not host.strip():
+        raise ValueError('Execution owner must include a non-empty host')
+    pid = owner.get('pid')
+    if type(pid) is not int or pid <= 0 or pid > _MAX_PID:
+        raise ValueError('Execution owner must include a valid PID')
+    if 'start' in owner and owner['start'] is not None:
+        if not isinstance(owner['start'], str) or not owner['start'].strip():
+            raise ValueError('Execution owner start timestamp must be a string or null')
+    return owner
+
+
 def owner_status(owner):
-    if not owner or owner.get('host') != socket.gethostname():
+    if not isinstance(owner, dict) or owner.get('host') != socket.gethostname():
         return 'unknown'
-    current = process_identity(owner['pid'])
+    pid = owner.get('pid')
+    if type(pid) is not int or pid <= 0 or pid > _MAX_PID:
+        return 'unknown'
+    current = process_identity(pid)
     if current is None:
         return 'exited'
     if owner.get('start') is None or current['start'] is None:
@@ -48,21 +83,38 @@ def read_journal(path):
     path = Path(path)
     if path.is_symlink():
         raise ValueError('Journal cannot be a symlink')
-    value = json.loads(path.read_bytes())
-    if value.get('schema_version') == 1:
-        return value
-    if value.get('schema_version') != 2 or value.get('kind') != 'profile-file-run':
+    try:
+        value = json.loads(path.read_bytes())
+    except ValueError as exc:
+        raise ValueError(f'Invalid journal JSON: {exc}') from exc
+    if not isinstance(value, dict):
+        raise ValueError('Journal root must be a JSON object')
+    sv = value.get('schema_version')
+    if type(sv) is not int:
         raise ValueError('Unsupported execution journal version')
-    checkpoint = value.get('events', {})
+    if sv == 1:
+        return value
+    if sv != 2 or value.get('kind') != 'profile-file-run':
+        raise ValueError('Unsupported execution journal version')
+    checkpoint = value.get('events')
+    if not isinstance(checkpoint, dict):
+        raise ValueError('Invalid journal checkpoint')
     expected_count = checkpoint.get('count')
     if type(expected_count) is not int or expected_count < 0:
         raise ValueError('Invalid journal checkpoint')
     log = path.with_name('events.jsonl')
     if log.is_symlink() or not log.is_file():
         raise ValueError('Execution event log is missing or unsafe')
-    operations = {row['step']: row for row in value['operations']}
-    if len(operations) != len(value['operations']):
-        raise ValueError('Duplicate journal step')
+    raw_ops = value.get('operations')
+    if not isinstance(raw_ops, list):
+        raise ValueError('Journal operations must be a list')
+    operations = {}
+    for row in raw_ops:
+        if not isinstance(row, dict) or type(row.get('step')) is not int or row['step'] < 0:
+            raise ValueError('Journal checkpoint operation is missing a valid step')
+        if row['step'] in operations:
+            raise ValueError('Duplicate journal step')
+        operations[row['step']] = row
     previous, count = '0' * 64, 0
     anchored = expected_count == 0 and checkpoint.get('digest') == previous
     with log.open('rb') as stream:
@@ -71,7 +123,12 @@ def read_journal(path):
                 # An incomplete final append has no committed event. Earlier
                 # complete intent remains sufficient to inspect the target.
                 break
-            event = json.loads(line)
+            try:
+                event = json.loads(line)
+            except ValueError as exc:
+                raise ValueError('Execution event log contains invalid JSON') from exc
+            if not isinstance(event, dict) or 'digest' not in event:
+                raise ValueError('Execution event is malformed')
             digest = event.pop('digest')
             count += 1
             if event.get('sequence') != count or event.get('previous') != previous or hashlib.sha256(encoded(event)).hexdigest() != digest:
@@ -80,15 +137,21 @@ def read_journal(path):
             if count == expected_count:
                 anchored = digest == checkpoint.get('digest')
             if count > expected_count:
-                if event['kind'] == 'operation':
-                    row = event['row']
-                    if type(row.get('step')) is not int or row['step'] < 0:
+                kind = event.get('kind')
+                if kind == 'operation':
+                    row = event.get('row')
+                    if not isinstance(row, dict) or type(row.get('step')) is not int or row['step'] < 0:
                         raise ValueError('Invalid execution step')
                     operations[row['step']] = row
-                elif event['kind'] == 'status':
-                    value.update(event['fields'])
+                elif kind == 'status':
+                    fields = event.get('fields')
+                    if not isinstance(fields, dict):
+                        raise ValueError('Invalid status event fields')
+                    value.update(fields)
                 else:
                     raise ValueError('Unknown execution event')
+                if 'at' not in event:
+                    raise ValueError('Execution event missing timestamp')
                 value['updated_at'] = event['at']
     if count < expected_count or not anchored:
         raise ValueError('Execution checkpoint does not match its log')
@@ -102,7 +165,7 @@ class JournalWriter:
         self.path, self.value, self.atomic_writer = Path(path), value, atomic_writer
         self.sequence, self.digest, self.next_checkpoint = 0, '0' * 64, 256
         self.value.update(schema_version=2, events={'count': 0, 'digest': self.digest},
-                          owner={**process_identity(), 'host': socket.gethostname()})
+                          owner=current_owner())
         self.atomic_writer(self.path.with_name('events.jsonl'), b'')
         self.checkpoint()
 
@@ -169,12 +232,12 @@ def unfinished(state_root, scopes=None):
 def reconciliation(journal_path):
     journal_path = Path(journal_path)
     path = journal_path.parents[2] / 'run-reconciliations' / (journal_path.parent.name + '.json')
-    if not path.exists():
-        return None
     if path.is_symlink() or path.parent.is_symlink():
         raise ValueError('Run reconciliation cannot be a symlink')
+    if not path.exists():
+        return None
     value = json.loads(path.read_bytes())
-    if value.get('schema_version') != 1 or value.get('kind') != 'superseded-run' or value.get('run_id') != journal_path.parent.name or not value.get('proofs'):
+    if type(value.get('schema_version')) is not int or value.get('schema_version') != 1 or value.get('kind') != 'superseded-run' or value.get('run_id') != journal_path.parent.name or not value.get('proofs'):
         raise ValueError('Invalid run reconciliation')
     if value.get('journal_sha256') != hashlib.sha256(journal_path.read_bytes()).hexdigest():
         return None

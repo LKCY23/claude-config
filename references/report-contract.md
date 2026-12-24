@@ -216,3 +216,11 @@ Codex         所选插件 3/3 通过     1 项待更新
 Agent plan 增加 `resource_inventory`，doctor 的 `--resources` 增加 `resource_inventories`；包含来源、归属、原生启停和分类差异，不包含正文或凭据。文件存在不等于原生发现，`native_discovery.status` 保留 `not_verified`。doctor 的 `installation`、`profile_selection`、可选 `app_processes` 与 `storage` 是观察证据，不能推断会话有效。
 
 `doctor --no-save` 明确不写报告；不能显示已保存地址。`retire-skills` 的 `retired_resources` 列出显式退役对象，预览与事务执行仍按公共协议返回。范围与限制见[部署一致性](deployment-consistency.md)。
+
+## 0.13.0 存储可观测性与受控存储治理（Phase 1A–1D）
+
+- `storage_summary()` 覆盖 `.state/` 全部 10 类受管目录（新增 `locks`、`releases`、`run-reconciliations`、`resource-reviews`），并为未知 `other_directories` 补充 `other_directory_details`（`files`、`logical_bytes`、`mtime`、`age_days`、`stale`）；`automatic_deletion` 保持 `false`。
+- 落盘报告在磁盘上移除重复的 `execution.results`（保留顶层 `results` 与 `execution.result_counts` / `by_owner`）；公开 `--format json` stdout（包括 `claude-config report --format json` 历史回放）经 `public_report_v1()` 还原 `execution.results` 并将压缩归档路径修正为实际 `.json.gz` 地址，维持 v1 合同兼容。
+- `claude-config report` 与 `explain_plan_stale` 透明读取 `.json` 与 `.json.gz`（按 `report_id` 去重，解压上限 64 MiB，拒绝符号链接）。
+- `claude-config gc` 默认只读预览且不向 `.state/reports/` 落盘，避免预览报告使自身 `plan_id` 失效；支持显式 `--only reports|runs|sources|trash` 类别隔离、`--compress-reports`、`--keep-reports`、`--keep-runs`、`--include-unreferenced-sources`、`--keep-releases` 与 `--config-dir`；`--write` 必须提供匹配动作绑定 `plan_id` 的 `--expect-plan-id`，按固定锁顺序（`global execution.lock` → `state execution.lock` → `state storage.lock LOCK_EX`）持锁复算后执行。
+- `runs`、`sources` 与 `releases` 删除全部走 `.state/.gc-trash/<tx_id>/manifest.json` 预写事务日志与 4 象限崩溃对账；`runs` 受 Tier 0 与三态 Fail-Closed 恢复依赖传递闭包保护，`sources`/`releases` 受 9 类 Fail-Closed 可达性根（含保留 run 的 `.before` 配置备份、Git 对象级 `catalog.json` 展开、`active-operation` 与 24h `staged-preview-pin` 租约）及 6 项正向白名单门禁 `verify_disposable_checkout()` 保护；执行中途出错或 `fsync` 失败准确记录 `execution.status = "partial"` 与 `durability` 标记。

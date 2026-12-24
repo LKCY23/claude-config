@@ -3,7 +3,7 @@ from dataclasses import dataclass, field
 import os
 import unicodedata
 
-from .reporting import clean_text, overview_lines, outcome_lines, report_sections, check_lines, STATUS_LABELS
+from .reporting import clean_text, overview_lines, outcome_lines, report_results, report_sections, check_lines, STATUS_LABELS
 
 
 @dataclass
@@ -87,8 +87,8 @@ def nodes_for(report):
         details = [line for line in body if line.startswith('文件与变更范围：')]
         lines = [line for line in body if line not in details]
         nodes.append(Node(title, lines, [Node('文件与变更范围', details)] if details else []))
-    if report['execution']['started'] and report['execution']['results']:
-        rows = report['execution']['results']
+    rows = report_results(report)
+    if report['execution']['started'] and rows:
         nodes.append(Node(f'逐文件执行与恢复明细（{len(rows)} 项）',
                           [STATUS_LABELS.get(row['status'], row['status']) + '：' + row.get('path', row.get('operation_id', '原生操作'))
                            for row in rows]))

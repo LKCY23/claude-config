@@ -7,7 +7,7 @@ from .core.execution_context import progress, prompt_input
 from .core.machine_profiles import MachineProfiles
 from .core.report_viewer import terminal_color_enabled
 from .core.reporting import encode_json, public_value
-from .core.schema import SchemaError
+from .core.schema import SchemaError, state_directory
 from .core.terminal_ui import badge, heading, meta_line, next_steps, style
 from .profile import ReportParser, UsageError, report_format
 
@@ -246,6 +246,7 @@ def main(argv):
             raise SchemaError('未找到 Machine；请运行 claude-config init，或指定 --machine。')
         profiles = MachineProfiles(machine_file, strict=False)
         config_dir = Path(profiles.effective['config_dir']).expanduser().absolute()
+        state_root = state_directory(profiles.effective)
         machine_id = profiles.effective['machine_id']
         color = terminal_color_enabled('text' if fmt == 'json' else fmt)
 
@@ -272,7 +273,7 @@ def main(argv):
 
         if args.subcommand == 'pull':
             progress('检查配置仓库拉取状态' if args.dry_run else '拉取配置仓库更新')
-            result = pull_repo(config_dir, dry_run=args.dry_run, fetch=True)
+            result = pull_repo(config_dir, dry_run=args.dry_run, fetch=True, state_root=state_root)
             result.update(schema_version=1, operation='data-pull', machine_id=machine_id, config_dir=str(config_dir))
             progress(None)
             print(encode_json(public_value(result)) if fmt == 'json' else _render_pull(result, color=color))
@@ -308,7 +309,7 @@ def main(argv):
         if execute:
             progress('对齐远端并对齐发布' if preview.get('status') == 'pending_reconcile_identical' else '提交并推送配置仓库变更')
             result = publish_repo(config_dir, message=args.message, create_pr=args.pr, dry_run=False,
-                                  fetch=not args.no_fetch, prefer_local=args.prefer_local)
+                                  fetch=not args.no_fetch, prefer_local=args.prefer_local, state_root=state_root)
             result.update(schema_version=1, operation='data-publish', machine_id=machine_id, config_dir=str(config_dir))
             progress(None)
             print(encode_json(public_value(result)) if fmt == 'json' else _render_publish(result, color=color))

@@ -300,6 +300,22 @@ def _main(argv):
             phase = 'execution'
             started = True
             report = plan.apply(manager.state_root)
+            if args.operation == 'adopt-baseline':
+                from .core.storage_locks import revoke_preview_pin_leases
+                adopted_pins = getattr(plan, '_adopted_pins', None) or {}
+                selected_source = report.get('catalog_source', {}).get('selected', {})
+                revoke_preview_pin_leases(
+                    manager.state_root,
+                    operation='fetch-baseline',
+                    repos_commits=adopted_pins.get('repos_commits') or (
+                        [(selected_source['repo'], selected_source['commit'])]
+                        if selected_source.get('repo') and selected_source.get('commit')
+                        else None
+                    ),
+                    release_records=adopted_pins.get('release_records') or (
+                        [args.release_record] if getattr(args, 'release_record', None) else None
+                    ),
+                )
     except (Exception, KeyboardInterrupt) as exc:
         # Native parser/error text can embed input values. Classification and an
         # existing safe plan explain failures without dumping original config.

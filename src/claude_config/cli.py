@@ -10,7 +10,7 @@ _PROFILE_COMMANDS = (
     'adopt-baseline', 'review-conflicts', 'reconcile-run', 'retire-skills',
 )
 _ALL_COMMANDS = (
-    'status', 'sync', 'data', 'profiles', 'resolve', 'baseline', 'report',
+    'status', 'sync', 'data', 'profiles', 'resolve', 'baseline', 'report', 'gc',
     'init', 'doctor', 'plugin', 'runs', 'app-profile', 'self-update',
     'fetch-baseline', 'cutover', 'migration',
     *_PROFILE_COMMANDS,
@@ -32,6 +32,7 @@ HELP = """usage: claude-config COMMAND [OPTIONS]
 本机设置：
   init       初始化/迁移 Machine 和明确指定的 Skill 入口，默认预览
   doctor     检查安装、本机绑定；--resources 盘点技能，--processes 观察 App 实例
+  gc         受控清理本机 .state 状态目录（默认只读预览，--write 需 --expect-plan-id）
 专项操作：
   plugin     插件 install/upgrade/unlock/enable/disable/list/status；统一预览及部署
   runs       只读查看执行状态；--run ID 核对当前文件与恢复证据
@@ -121,6 +122,9 @@ def main(argv=None):
     if command == 'report':
         from .report_cmd import main as run
         return run(argv[1:])
+    if command == 'gc':
+        from .gc_cmd import main as run
+        return with_progress(run, argv[1:])
     if command == 'status':
         from .status_cmd import main as run
         return with_progress(run, argv[1:])

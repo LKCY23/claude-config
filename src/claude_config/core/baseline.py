@@ -98,10 +98,18 @@ def adopt_baseline(manager, alias, commit, checkout, release_record, source_map=
     manager.references[reference] = root
     verify_git(root, target['repo'], commit)
     values = {}
+    adopted_records = []
+    adopted_commits = {(target['repo'], commit)}
     for name, selected_target in targets.items():
         require(name in manager.machine['catalog_roots'], 'Catalog is not bound: ' + name)
         record_path = Path(release_record) if name == alias else Path(release_record).parent / (name + '.baseline.json')
+        adopted_records.append(record_path)
+        adopted_commits.add((selected_target['repo'], selected_target['commit']))
         values[name] = released_catalog(manager, name, selected_target, root, record_path)
+        for item in values[name].get('resources', {}).values():
+            src = item.get('source') or {}
+            if src.get('kind') in ('external', 'submodule') and src.get('repo') and src.get('commit'):
+                adopted_commits.add((src['repo'], src['commit']))
     checks = [{'name': 'release_record', 'status': 'passed', 'level': 'structural', 'reason': 'Prepared release identity and committed registry bytes verified; no resource business logic is executed'}]
     if mapping:
         checks.append({'name': 'catalog_source_map', 'status': 'passed',
@@ -184,4 +192,9 @@ def adopt_baseline(manager, alias, commit, checkout, release_record, source_map=
                           'catalog-baseline-selection', lambda data: (guard(data), validate_catalogs(parse_yaml(data))), expected),
                FileChange(manager.machine_path, snapshot_read(manager.machine_path)[0] if machine == manager.local_machine else yaml.safe_dump(machine, sort_keys=False, allow_unicode=True).encode(),
                           'catalog-prepared-root', lambda data: (guard(data), validate_machine(parse_yaml(data))), manager.sources[manager.machine_path])]
-    return FilePlan(changes, sources=manager.sources, scopes=[str(manager.native_path.resolve())], report=report, directories=directories)
+    plan = FilePlan(changes, sources=manager.sources, scopes=[str(manager.native_path.resolve())], report=report, directories=directories)
+    plan._adopted_pins = {
+        'repos_commits': sorted(adopted_commits),
+        'release_records': adopted_records,
+    }
+    return plan

@@ -1,4 +1,5 @@
 """Read-only inspection, pull, validation, and guarded publish helpers for the config_dir Git repository."""
+from contextlib import nullcontext
 from datetime import datetime
 import difflib
 import json
@@ -10,6 +11,19 @@ from .plugin_locks import validate_locks
 from .schema import (AGENTS, APPS, PLUGIN_LOCK_SUFFIX, SchemaError, mapping, profile_yaml_files,
                      validate_catalogs, validate_machine_profiles, validate_profile, within)
 from .fields import validate_settings
+from .storage_locks import storage_lock
+
+
+def _data_repo_lock(root, state_root=None):
+    """Acquire storage.lock (LOCK_SH) for config_dir mutations, honoring custom runtime.state_dir."""
+    if state_root is not None:
+        return storage_lock(Path(state_root).expanduser().absolute(), exclusive=False)
+    default_state = Path(root) / '.state'
+    if default_state.is_symlink():
+        raise ValueError(f'State directory cannot be a symlink: {default_state}')
+    if default_state.is_dir():
+        return storage_lock(default_state, exclusive=False)
+    return nullcontext()
 
 
 def _run_git(root, args, *, read_only=True, timeout=60):
@@ -179,7 +193,7 @@ def inspect_repo(config_dir, *, fetch=False, timeout=60):
     }
 
 
-def pull_repo(config_dir, *, dry_run=False, fetch=True):
+def pull_repo(config_dir, *, dry_run=False, fetch=True, state_root=None):
     """Safely fast-forward pull config_dir, refusing dirty or diverged trees."""
     root = Path(config_dir).expanduser().absolute()
     info = inspect_repo(root, fetch=fetch)
@@ -230,14 +244,14 @@ def pull_repo(config_dir, *, dry_run=False, fetch=True):
         }
 
     before_head = info['head_full']
-    pull_res = _run_git(root, ['pull', '--ff-only'], read_only=False)
-    if pull_res.returncode != 0:
-        detail = (pull_res.stderr or pull_res.stdout or 'git pull --ff-only failed').strip()
-        return {'ready': False, 'preview_only': False, 'status': 'pull_failed',
-                'pulled': False, 'reason': f'git pull --ff-only 失败：{detail}',
-                'repo': inspect_repo(root, fetch=False), 'updated_files': []}
-
-    after_info = inspect_repo(root, fetch=False)
+    with _data_repo_lock(root, state_root=state_root):
+        pull_res = _run_git(root, ['pull', '--ff-only'], read_only=False)
+        if pull_res.returncode != 0:
+            detail = (pull_res.stderr or pull_res.stdout or 'git pull --ff-only failed').strip()
+            return {'ready': False, 'preview_only': False, 'status': 'pull_failed',
+                    'pulled': False, 'reason': f'git pull --ff-only 失败：{detail}',
+                    'repo': inspect_repo(root, fetch=False), 'updated_files': []}
+        after_info = inspect_repo(root, fetch=False)
     if before_head and after_info['head_full']:
         changed_res = _run_git(root, ['diff', '--name-only', f"{before_head}..{after_info['head_full']}"], read_only=True)
         if changed_res.returncode == 0:
@@ -663,7 +677,7 @@ def check_data_repo_sync_for_paths(config_dir, target_paths, *, fetch=True, time
     return {'status': 'behind_disjoint', 'behind': info['behind'], 'upstream': upstream, 'repo': info}
 
 
-def publish_repo(config_dir, *, message=None, create_pr=False, dry_run=False, fetch=None, prefer_local=False):
+def publish_repo(config_dir, *, message=None, create_pr=False, dry_run=False, fetch=None, prefer_local=False, state_root=None):
     """Validate config_dir, show diff preview, reconcile safe behind states, or stage/commit/push."""
     root = Path(config_dir).expanduser().absolute()
     info = inspect_repo(root, fetch=False)
@@ -759,18 +773,19 @@ def publish_repo(config_dir, *, message=None, create_pr=False, dry_run=False, fe
                     'validation': validation,
                     'repo': info,
                 }
-            revert_err = _revert_redundant_local_changes(root, info)
-            if revert_err:
-                return {'ready': False, 'preview_only': False, 'status': 'reconcile_failed',
-                        'reason': f'清理重复本地改动失败：{revert_err}', 'files': files,
-                        'validation': validation, 'repo': inspect_repo(root)}
-            pull_res = _run_git(root, ['pull', '--ff-only'], read_only=False)
-            if pull_res.returncode != 0:
-                detail = (pull_res.stderr or pull_res.stdout or 'git pull --ff-only failed').strip()
-                return {'ready': False, 'preview_only': False, 'status': 'pull_failed',
-                        'reason': f'对齐远端提交失败：{detail}', 'files': files,
-                        'validation': validation, 'repo': inspect_repo(root)}
-            after_info = inspect_repo(root, fetch=False)
+            with _data_repo_lock(root, state_root=state_root):
+                revert_err = _revert_redundant_local_changes(root, info)
+                if revert_err:
+                    return {'ready': False, 'preview_only': False, 'status': 'reconcile_failed',
+                            'reason': f'清理重复本地改动失败：{revert_err}', 'files': files,
+                            'validation': validation, 'repo': inspect_repo(root)}
+                pull_res = _run_git(root, ['pull', '--ff-only'], read_only=False)
+                if pull_res.returncode != 0:
+                    detail = (pull_res.stderr or pull_res.stdout or 'git pull --ff-only failed').strip()
+                    return {'ready': False, 'preview_only': False, 'status': 'pull_failed',
+                            'reason': f'对齐远端提交失败：{detail}', 'files': files,
+                            'validation': validation, 'repo': inspect_repo(root)}
+                after_info = inspect_repo(root, fetch=False)
             return {
                 'ready': True,
                 'preview_only': False,
@@ -891,134 +906,135 @@ def publish_repo(config_dir, *, message=None, create_pr=False, dry_run=False, fe
 
     target_branch = info['branch']
     created_branch = None
-    if create_pr and target_branch in ('master', 'main', 'HEAD (detached)'):
-        stamp = datetime.now().strftime('%Y%m%d-%H%M%S')
-        candidate = f'sync/{stamp}'
-        suffix = 0
-        while _run_git(root, ['show-ref', '--verify', '--quiet', f'refs/heads/{candidate}'], read_only=True).returncode == 0:
-            suffix += 1
-            candidate = f'sync/{stamp}-{suffix}'
-        br_res = _run_git(root, ['checkout', '-b', candidate], read_only=False)
-        if br_res.returncode != 0:
-            detail = (br_res.stderr or br_res.stdout or 'git checkout -b failed').strip()
-            return {'ready': False, 'preview_only': False, 'status': 'branch_failed',
-                    'reason': f'创建同步分支失败：{detail}', 'repo': info, 'validation': validation}
-        target_branch = candidate
-        created_branch = candidate
-
     orig_head = info['head_full']
     pre_rebase_head = orig_head
     commit_sha = info['head']
     committed = False
     rebased = False
-    if will_prefer_local and info['upstream']:
-        snapshots, snap_err = _snapshot_local_paths(root, files)
-        if snap_err:
-            return {'ready': False, 'preview_only': False, 'status': 'reconcile_failed',
-                    'reason': snap_err, 'files': files, 'validation': validation, 'repo': inspect_repo(root)}
-        reset_res = _run_git(root, ['reset', '--hard', info['upstream']], read_only=False)
-        if reset_res.returncode != 0:
-            detail = (reset_res.stderr or reset_res.stdout or 'git reset --hard failed').strip()
-            return {'ready': False, 'preview_only': False, 'status': 'reconcile_failed',
-                    'reason': f"基于 {info['upstream']} 对齐失败：{detail}", 'files': files,
-                    'validation': validation, 'repo': inspect_repo(root)}
-        try:
-            _restore_local_paths(root, snapshots)
-            validation = validate_data_repo(root)
-        except OSError as exc:
-            if orig_head:
-                _run_git(root, ['reset', '--hard', orig_head], read_only=False)
-                _restore_local_paths(root, snapshots)
-            return {'ready': False, 'preview_only': False, 'status': 'reconcile_failed',
-                    'reason': f'恢复本地改动失败，已还原现场：{exc}', 'files': files,
-                    'validation': validation, 'repo': inspect_repo(root)}
-        if not validation['ok']:
-            if orig_head:
-                _run_git(root, ['reset', '--hard', orig_head], read_only=False)
-                _restore_local_paths(root, snapshots)
-            first = validation['errors'][0]
-            return {
-                'ready': False,
-                'preview_only': False,
-                'status': 'validation_failed',
-                'reason': f"基于远端合并本地改动后校验未通过（{first['file']}），已完整还原现场：{first['reason']}",
-                'validation': validation,
-                'repo': inspect_repo(root, fetch=False),
-            }
-        add_res = _run_git(root, ['add', '-A', '--', *files], read_only=False)
-        if add_res.returncode != 0:
-            if orig_head:
-                _run_git(root, ['reset', '--hard', orig_head], read_only=False)
-                _restore_local_paths(root, snapshots)
-            detail = (add_res.stderr or add_res.stdout or 'git add failed').strip()
-            return {'ready': False, 'preview_only': False, 'status': 'git_add_failed',
-                    'reason': f'暂存改动失败，已还原现场：{detail}', 'files': files,
-                    'repo': inspect_repo(root, fetch=False), 'validation': validation}
-        commit_res = _run_git(root, ['commit', '--only', '-m', proposed_message, '--', *files], read_only=False)
-        if commit_res.returncode != 0:
-            if orig_head:
-                _run_git(root, ['reset', '--hard', orig_head], read_only=False)
-                _restore_local_paths(root, snapshots)
-            detail = (commit_res.stderr or commit_res.stdout or 'git commit failed').strip()
-            return {'ready': False, 'preview_only': False, 'status': 'git_commit_failed',
-                    'reason': f'提交失败，已还原现场：{detail}', 'files': files,
-                    'repo': inspect_repo(root, fetch=False), 'validation': validation}
-        committed = True
-        rebased = True
-        after_commit = inspect_repo(root, fetch=False)
-        commit_sha = after_commit['head']
-    elif files:
-        add_res = _run_git(root, ['add', '-A', '--', *files], read_only=False)
-        if add_res.returncode != 0:
-            detail = (add_res.stderr or add_res.stdout or 'git add failed').strip()
-            return {'ready': False, 'preview_only': False, 'status': 'git_add_failed',
-                    'reason': f'暂存改动失败：{detail}', 'files': files, 'repo': inspect_repo(root), 'validation': validation}
-        commit_res = _run_git(root, ['commit', '--only', '-m', proposed_message, '--', *files], read_only=False)
-        if commit_res.returncode != 0:
-            detail = (commit_res.stderr or commit_res.stdout or 'git commit failed').strip()
-            return {'ready': False, 'preview_only': False, 'status': 'git_commit_failed',
-                    'reason': f'提交失败：{detail}', 'files': files, 'repo': inspect_repo(root), 'validation': validation}
-        committed = True
-        after_commit = inspect_repo(root, fetch=False)
-        commit_sha = after_commit['head']
-        pre_rebase_head = after_commit['head_full']
+    with _data_repo_lock(root, state_root=state_root):
+        if create_pr and target_branch in ('master', 'main', 'HEAD (detached)'):
+            stamp = datetime.now().strftime('%Y%m%d-%H%M%S')
+            candidate = f'sync/{stamp}'
+            suffix = 0
+            while _run_git(root, ['show-ref', '--verify', '--quiet', f'refs/heads/{candidate}'], read_only=True).returncode == 0:
+                suffix += 1
+                candidate = f'sync/{stamp}-{suffix}'
+            br_res = _run_git(root, ['checkout', '-b', candidate], read_only=False)
+            if br_res.returncode != 0:
+                detail = (br_res.stderr or br_res.stdout or 'git checkout -b failed').strip()
+                return {'ready': False, 'preview_only': False, 'status': 'branch_failed',
+                        'reason': f'创建同步分支失败：{detail}', 'repo': info, 'validation': validation}
+            target_branch = candidate
+            created_branch = candidate
 
-    if will_rebase and info['upstream']:
-        rebase_res = _run_git(root, ['rebase', info['upstream']], read_only=False)
-        if rebase_res.returncode != 0:
-            _run_git(root, ['rebase', '--abort'], read_only=False)
-            if pre_rebase_head:
-                _run_git(root, ['reset', '--hard', pre_rebase_head], read_only=False)
-            if committed and orig_head:
-                _run_git(root, ['reset', '--mixed', orig_head], read_only=False)
-            detail = (rebase_res.stderr or rebase_res.stdout or 'git rebase failed').strip()
-            return {
-                'ready': False,
-                'preview_only': False,
-                'status': 'behind_conflict',
-                'reason': f"安全变基到 {info['upstream']} 失败，已完整还原本地工作区；请先手动同步或改用 `claude-config data publish --pr`。（{detail}）",
-                'files': files,
-                'validation': validation,
-                'repo': inspect_repo(root, fetch=False),
-            }
-        rebased = True
-        after_rebase = inspect_repo(root, fetch=False)
-        commit_sha = after_rebase['head']
-        validation = validate_data_repo(root)
-        if not validation['ok']:
-            if pre_rebase_head:
-                _run_git(root, ['reset', '--hard', pre_rebase_head], read_only=False)
-            if committed and orig_head:
-                _run_git(root, ['reset', '--mixed', orig_head], read_only=False)
-            first = validation['errors'][0]
-            return {
-                'ready': False,
-                'preview_only': False,
-                'status': 'validation_failed',
-                'reason': f"变基合并后校验未通过（{first['file']}），已完整还原现场：{first['reason']}",
-                'validation': validation,
-                'repo': inspect_repo(root, fetch=False),
-            }
+        if will_prefer_local and info['upstream']:
+            snapshots, snap_err = _snapshot_local_paths(root, files)
+            if snap_err:
+                return {'ready': False, 'preview_only': False, 'status': 'reconcile_failed',
+                        'reason': snap_err, 'files': files, 'validation': validation, 'repo': inspect_repo(root)}
+            reset_res = _run_git(root, ['reset', '--hard', info['upstream']], read_only=False)
+            if reset_res.returncode != 0:
+                detail = (reset_res.stderr or reset_res.stdout or 'git reset --hard failed').strip()
+                return {'ready': False, 'preview_only': False, 'status': 'reconcile_failed',
+                        'reason': f"基于 {info['upstream']} 对齐失败：{detail}", 'files': files,
+                        'validation': validation, 'repo': inspect_repo(root)}
+            try:
+                _restore_local_paths(root, snapshots)
+                validation = validate_data_repo(root)
+            except OSError as exc:
+                if orig_head:
+                    _run_git(root, ['reset', '--hard', orig_head], read_only=False)
+                    _restore_local_paths(root, snapshots)
+                return {'ready': False, 'preview_only': False, 'status': 'reconcile_failed',
+                        'reason': f'恢复本地改动失败，已还原现场：{exc}', 'files': files,
+                        'validation': validation, 'repo': inspect_repo(root)}
+            if not validation['ok']:
+                if orig_head:
+                    _run_git(root, ['reset', '--hard', orig_head], read_only=False)
+                    _restore_local_paths(root, snapshots)
+                first = validation['errors'][0]
+                return {
+                    'ready': False,
+                    'preview_only': False,
+                    'status': 'validation_failed',
+                    'reason': f"基于远端合并本地改动后校验未通过（{first['file']}），已完整还原现场：{first['reason']}",
+                    'validation': validation,
+                    'repo': inspect_repo(root, fetch=False),
+                }
+            add_res = _run_git(root, ['add', '-A', '--', *files], read_only=False)
+            if add_res.returncode != 0:
+                if orig_head:
+                    _run_git(root, ['reset', '--hard', orig_head], read_only=False)
+                    _restore_local_paths(root, snapshots)
+                detail = (add_res.stderr or add_res.stdout or 'git add failed').strip()
+                return {'ready': False, 'preview_only': False, 'status': 'git_add_failed',
+                        'reason': f'暂存改动失败，已还原现场：{detail}', 'files': files,
+                        'repo': inspect_repo(root, fetch=False), 'validation': validation}
+            commit_res = _run_git(root, ['commit', '--only', '-m', proposed_message, '--', *files], read_only=False)
+            if commit_res.returncode != 0:
+                if orig_head:
+                    _run_git(root, ['reset', '--hard', orig_head], read_only=False)
+                    _restore_local_paths(root, snapshots)
+                detail = (commit_res.stderr or commit_res.stdout or 'git commit failed').strip()
+                return {'ready': False, 'preview_only': False, 'status': 'git_commit_failed',
+                        'reason': f'提交失败，已还原现场：{detail}', 'files': files,
+                        'repo': inspect_repo(root, fetch=False), 'validation': validation}
+            committed = True
+            rebased = True
+            after_commit = inspect_repo(root, fetch=False)
+            commit_sha = after_commit['head']
+        elif files:
+            add_res = _run_git(root, ['add', '-A', '--', *files], read_only=False)
+            if add_res.returncode != 0:
+                detail = (add_res.stderr or add_res.stdout or 'git add failed').strip()
+                return {'ready': False, 'preview_only': False, 'status': 'git_add_failed',
+                        'reason': f'暂存改动失败：{detail}', 'files': files, 'repo': inspect_repo(root), 'validation': validation}
+            commit_res = _run_git(root, ['commit', '--only', '-m', proposed_message, '--', *files], read_only=False)
+            if commit_res.returncode != 0:
+                detail = (commit_res.stderr or commit_res.stdout or 'git commit failed').strip()
+                return {'ready': False, 'preview_only': False, 'status': 'git_commit_failed',
+                        'reason': f'提交失败：{detail}', 'files': files, 'repo': inspect_repo(root), 'validation': validation}
+            committed = True
+            after_commit = inspect_repo(root, fetch=False)
+            commit_sha = after_commit['head']
+            pre_rebase_head = after_commit['head_full']
+
+        if will_rebase and info['upstream']:
+            rebase_res = _run_git(root, ['rebase', info['upstream']], read_only=False)
+            if rebase_res.returncode != 0:
+                _run_git(root, ['rebase', '--abort'], read_only=False)
+                if pre_rebase_head:
+                    _run_git(root, ['reset', '--hard', pre_rebase_head], read_only=False)
+                if committed and orig_head:
+                    _run_git(root, ['reset', '--mixed', orig_head], read_only=False)
+                detail = (rebase_res.stderr or rebase_res.stdout or 'git rebase failed').strip()
+                return {
+                    'ready': False,
+                    'preview_only': False,
+                    'status': 'behind_conflict',
+                    'reason': f"安全变基到 {info['upstream']} 失败，已完整还原本地工作区；请先手动同步或改用 `claude-config data publish --pr`。（{detail}）",
+                    'files': files,
+                    'validation': validation,
+                    'repo': inspect_repo(root, fetch=False),
+                }
+            rebased = True
+            after_rebase = inspect_repo(root, fetch=False)
+            commit_sha = after_rebase['head']
+            validation = validate_data_repo(root)
+            if not validation['ok']:
+                if pre_rebase_head:
+                    _run_git(root, ['reset', '--hard', pre_rebase_head], read_only=False)
+                if committed and orig_head:
+                    _run_git(root, ['reset', '--mixed', orig_head], read_only=False)
+                first = validation['errors'][0]
+                return {
+                    'ready': False,
+                    'preview_only': False,
+                    'status': 'validation_failed',
+                    'reason': f"变基合并后校验未通过（{first['file']}），已完整还原现场：{first['reason']}",
+                    'validation': validation,
+                    'repo': inspect_repo(root, fetch=False),
+                }
 
     push_args = ['push', '-u', 'origin', target_branch] if (create_pr or created_branch) else ['push']
     push_res = _run_git(root, push_args, read_only=False)

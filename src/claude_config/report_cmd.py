@@ -1,4 +1,5 @@
 """Read-only viewer for saved claude-config JSON reports."""
+import gzip
 from pathlib import Path
 import re
 import sys
@@ -11,7 +12,11 @@ from .core.reporting import (
     encode_json,
     exit_code,
     fallback_state_root,
+    list_report_files,
+    public_report_v1,
+    read_report_bytes,
     render_text,
+    report_id_from_path,
     save_report,
 )
 from .core.schema import SchemaError, require, state_directory, validate_machine
@@ -34,25 +39,24 @@ def _resolve_report_file(target, state_root):
     reports_dir = state_root / 'reports'
     if target == 'last':
         require(reports_dir.is_dir(), '尚未找到已保存的报告目录；请先执行一次 plan、doctor 或其他命令。')
-        candidates = [path for path in reports_dir.glob('*.json') if path.is_file() and not path.is_symlink()]
+        candidates = list_report_files(reports_dir)
         require(bool(candidates), '报告目录中暂无已保存的报告。')
-        candidates.sort(key=lambda item: (item.stat().st_mtime_ns, item.name), reverse=True)
         return candidates[0]
     normalized = target.lower()
     if re.fullmatch(r'[0-9a-f]{8,32}', normalized):
         require(reports_dir.is_dir(), '尚未找到已保存的报告目录。')
         matches = [
-            path for path in reports_dir.glob('*.json')
-            if path.stem.lower().startswith(normalized) and path.is_file() and not path.is_symlink()
+            path for path in list_report_files(reports_dir)
+            if (report_id_from_path(path) or '').startswith(normalized)
         ]
         require(len(matches) > 0, f'未找到匹配报告 ID 的记录：{normalized}')
         require(len(matches) == 1, f'报告 ID 前缀不唯一：{normalized}（匹配 {len(matches)} 条，请提供更长前缀）')
         return matches[0]
-    if target.endswith('.json'):
+    if target.endswith('.json') or target.endswith('.json.gz'):
         candidate = Path(target).expanduser().absolute()
         require(candidate.is_file() and not candidate.is_symlink(), '找不到指定的报告 JSON 文件（或目标为符号链接）。')
         return candidate
-    raise UsageError('报告目标应为 last、8-32 位十六进制报告 ID，或明确存在的 .json 文件路径。')
+    raise UsageError('报告目标应为 last、8-32 位十六进制报告 ID，或明确存在的 .json/.json.gz 文件路径。')
 
 
 _REQUIRED_REPORT_KEYS = {
@@ -102,16 +106,17 @@ def _validate_loaded_report(report):
     require(isinstance(report['recovery'], dict), '报告缺少有效的 recovery 字段。')
 
 
-def _emit_loaded_report(report, mode, *, verbose=False):
+def _emit_loaded_report(report, mode, *, verbose=False, loaded_path=None):
+    public = public_report_v1(report, loaded_path=loaded_path)
     if mode == 'json':
-        print(encode_json(report))
+        print(encode_json(public))
         return 0
     launch_tui = mode == 'tui' or (mode == 'auto' and terminal_interactive('tui'))
     viewed = False
     if launch_tui and terminal_interactive('tui'):
-        viewed = show_report(report)
+        viewed = show_report(public)
     color = (mode == 'auto' and not viewed and terminal_color_enabled('auto'))
-    print(render_text(report, brief=viewed, verbose=verbose, color=color))
+    print(render_text(public, brief=viewed, verbose=verbose, color=color))
     return 0
 
 
@@ -120,7 +125,7 @@ def main(argv=None):
     mode = report_format(argv)
     verbose = report_verbose(argv)
     parser = ReportParser(description=__doc__, prog='claude-config report')
-    parser.add_argument('target', nargs='?', default='last', help='last（默认）、8-32 位 report ID 或 .json 文件路径')
+    parser.add_argument('target', nargs='?', default='last', help='last（默认）、8-32 位 report ID 或 .json/.json.gz 文件路径')
     parser.add_argument('--machine', type=Path, default=Path.home() / '.claude-config-tool/machine.yaml')
     parser.add_argument('--state-dir', type=Path)
     parser.add_argument('--format', choices=('auto', 'tui', 'text', 'json'), default='auto')
@@ -129,11 +134,11 @@ def main(argv=None):
         args = parser.parse_args(argv)
         state_root = _state_root_for_report(args.machine, args.state_dir)
         path = _resolve_report_file(args.target, state_root)
-        raw, _ = snapshot_read(path)
+        raw = read_report_bytes(path)
         report = parse_json(raw)
         _validate_loaded_report(report)
-        return _emit_loaded_report(report, args.format, verbose=args.verbose)
-    except (UsageError, SchemaError, ValueError, OSError, yaml.YAMLError) as exc:
+        return _emit_loaded_report(report, args.format, verbose=args.verbose, loaded_path=path)
+    except (UsageError, SchemaError, ValueError, OSError, yaml.YAMLError, gzip.BadGzipFile) as exc:
         code = 'invalid_arguments' if isinstance(exc, UsageError) else 'report_load_failed'
         reason = (str(exc) if isinstance(exc, (UsageError, SchemaError))
                   else '无法读取或解析报告文件；请检查文件路径、权限及 JSON 格式。')

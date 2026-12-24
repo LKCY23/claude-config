@@ -9,6 +9,7 @@ from .core.manager import ProfileManager
 from .core.plugin_manager import PluginManager
 from .core.schema import SchemaError, require
 from .core.source_transport import DEFAULT_GIT_TRANSPORT, GIT_TRANSPORTS
+from .core.storage_locks import DEFAULT_PREVIEW_LEASE_HOURS, StorageLease, revoke_preview_pin_leases
 from .core.terminal_ui import badge, heading, meta_line, pad_display, style
 from .core.transaction import PlanStale, UnfinishedRun, plan_id_matches
 from .core.report_viewer import show_report, terminal_color_enabled, terminal_interactive
@@ -173,27 +174,40 @@ def main(argv=None):
             require(bool(sep and key and value) and key not in bindings, 'Binding must be a unique NAME=MACHINE_REFERENCE')
             bindings[key] = value
         manager = ProfileManager(args.machine, args.agent)
-        service = PluginManager(manager, git_transport=args.git_transport)
         if query:
+            service = PluginManager(manager, git_transport=args.git_transport)
             report = service.inventory(args.plugin)
         else:
-            plan = service.plan(args.action, args.plugin, version=args.version, commit=args.commit,
-                                enable=args.enable, disabled=args.disabled, bindings=bindings,
-                                local_only=args.local_only, promote=args.promote, also_profiles=args.also_profiles)
-            report = plan.report
-            if args.expect_plan_id and not plan_id_matches(report['plan_id'], args.expect_plan_id, strict_format=False):
-                raise PlanStale('Plugin plan changed; preview again')
-            interactive = sys.stdin.isatty() and sys.stdout.isatty() and args.format != 'json'
-            execute = args.write
-            if not args.write and not args.dry_run and interactive and report['ready']:
-                confirm_color = terminal_color_enabled(args.format)
-                shown = build_report(report, operation=operation, preview_only=True, manager=manager, context=context)
-                print(summary(shown, color=confirm_color) + '\n\n' + render_text(shown, color=confirm_color))
-                execute = prompt_input('执行这份插件计划？[y/N] ').strip().lower() in ('y', 'yes')
-            if execute and report['ready']:
-                preview = False
-                started = True
-                report = plan.apply(manager.state_root)
+            with StorageLease(manager.state_root, operation) as lease:
+                service = PluginManager(manager, git_transport=args.git_transport, lease=lease)
+                plan = service.plan(args.action, args.plugin, version=args.version, commit=args.commit,
+                                    enable=args.enable, disabled=args.disabled, bindings=bindings,
+                                    local_only=args.local_only, promote=args.promote, also_profiles=args.also_profiles)
+                report = plan.report
+                if args.expect_plan_id and not plan_id_matches(report['plan_id'], args.expect_plan_id, strict_format=False):
+                    raise PlanStale('Plugin plan changed; preview again')
+                interactive = sys.stdin.isatty() and sys.stdout.isatty() and args.format != 'json'
+                execute = args.write
+                interactive_cancelled = False
+                if not args.write and not args.dry_run and interactive and report['ready']:
+                    confirm_color = terminal_color_enabled(args.format)
+                    shown = build_report(report, operation=operation, preview_only=True, manager=manager, context=context)
+                    print(summary(shown, color=confirm_color) + '\n\n' + render_text(shown, color=confirm_color))
+                    execute = prompt_input('执行这份插件计划？[y/N] ').strip().lower() in ('y', 'yes')
+                    interactive_cancelled = not execute
+                if execute and report['ready']:
+                    preview = False
+                    started = True
+                    report = plan.apply(manager.state_root)
+                    if service.referenced_sources:
+                        revoke_preview_pin_leases(
+                            manager.state_root,
+                            operations=('plugin-install', 'plugin-upgrade', 'plugin-unlock'),
+                            repos_commits=service.referenced_sources,
+                        )
+                elif report['ready'] and not interactive_cancelled and service.referenced_sources:
+                    # Preserve prepared/referenced sources across preview -> --write process gap for 24h
+                    lease.convert_to_preview_pin(hours=DEFAULT_PREVIEW_LEASE_HOURS)
         report = build_report(report, operation=operation, preview_only=preview, manager=manager, context=context, execution_started=started)
     except (Exception, KeyboardInterrupt) as exc:
         report = plan.report if plan else report

@@ -12,6 +12,7 @@ import yaml
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 from claude_config import migration as migration_config
 from claude_config.core.migration_inventory import inventory
+from claude_config.core.reporting import public_report_v1
 
 
 class InventoryTests(unittest.TestCase):
@@ -101,7 +102,9 @@ class InventoryTests(unittest.TestCase):
         report = json.loads(output.getvalue())
         self.assertEqual(code, 0)
         self.assertTrue(report['artifacts']['saved'])
-        self.assertEqual(json.loads(Path(report['artifacts']['json_path']).read_text()), report)
+        saved = json.loads(Path(report['artifacts']['json_path']).read_text())
+        self.assertNotIn('results', saved['execution'])
+        self.assertEqual(public_report_v1(saved), report)
         self.assertFalse((self.data / 'profiles').exists())
         self.assertNotIn('PRIVATE', output.getvalue())
 

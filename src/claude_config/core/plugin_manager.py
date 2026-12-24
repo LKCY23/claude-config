@@ -122,7 +122,18 @@ class PluginManager:
             if active_lease is not None:
                 active_lease.add_commit(declared['repo'], declared['commit'])
             self.referenced_sources.append((declared['repo'], declared['commit']))
-        if not bound.exists():
+        needs_prepare = not bound.exists()
+        if not needs_prepare and is_private_cache and bound.is_dir():
+            from .sparse_checkout import sparse_paths_covered
+            from .storage_locks import read_source_marker
+            try:
+                marker = read_source_marker(bound)
+            except (OSError, ValueError, SchemaError):
+                marker = None
+            if marker is not None and marker.get('checkout_mode') == 'sparse':
+                if not sparse_paths_covered(marker.get('sparse_paths'), [declared['path']]):
+                    needs_prepare = True
+        if needs_prepare:
             require(is_private_cache,
                     'Missing custom catalog checkout must be prepared explicitly; automatic fetching only writes private source cache')
             self.prepare_source({**declared})
@@ -246,6 +257,8 @@ class PluginManager:
         verify_git(root, source['repo'], source['commit'])
         if created:
             self.prepared.append({'repo': source['repo'], 'commit': source['commit'], 'path': str(root)})
+            if hasattr(self, 'resolver') and self.resolver is not None:
+                self.resolver.invalidate_repo(root)
         return root.resolve()
 
     def package_pin(self, ref, item, declared, source, resolution, expected_version=None):

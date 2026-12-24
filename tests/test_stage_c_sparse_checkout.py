@@ -119,6 +119,9 @@ class StageCSparseCheckoutTests(unittest.TestCase):
         (self.upstream / '.agents/skills/beta').mkdir(parents=True)
         (self.upstream / 'crates').mkdir(parents=True)
         (self.upstream / 'docs').mkdir(parents=True)
+        (self.upstream / '.gitignore').write_text('*.tmp\n')
+        (self.upstream / '.agents/.gitignore').write_text('*.bak\n')
+        (self.upstream / '.gitmodules').write_text('# placeholder gitmodules\n')
         (self.upstream / '.agents/skills/alpha/SKILL.md').write_text('alpha skill\n')
         (self.upstream / '.agents/skills/alpha/ref.md').write_text('alpha ref\n')
         os.symlink('ref.md', self.upstream / '.agents/skills/alpha/link.md')
@@ -335,6 +338,13 @@ class StageCSparseCheckoutTests(unittest.TestCase):
             verify_disposable_checkout(self.checkout, self.slug, self.commit, expected_repo=self.repo)
         _run_git(self.checkout, 'update-index', '--no-assume-unchanged', '.agents/skills/alpha/SKILL.md')
 
+        # 6b. Empty unexpected directory under excluded sparse subtree (P2-3 regression!)
+        empty_excluded = self.checkout / 'crates'
+        empty_excluded.mkdir()
+        with self.assertRaisesRegex(ValueError, 'unexpected directory in sparse checkout'):
+            verify_disposable_checkout(self.checkout, self.slug, self.commit, expected_repo=self.repo)
+        empty_excluded.rmdir()
+
         # 7. Dangling local Git blob object inside sparse checkout (must be caught OFFLINE!)
         shutil.rmtree(self.upstream)
         res = subprocess.run(
@@ -355,18 +365,113 @@ class StageCSparseCheckoutTests(unittest.TestCase):
             verify_disposable_checkout(self.checkout, self.slug, self.commit, expected_repo=self.repo)
 
     def test_fetch_baseline_aggregates_multi_alias_and_external_evidence_sparse_paths(self):
-        # P0-C4 regression: directory resources do NOT invent nonexistent sibling evidence paths,
-        # while single-file resources DO include parent/evidence!
+        # P0-C4 & P2-2 regression: directory resources do NOT invent nonexistent sibling evidence paths,
+        # single-file resources normalize `..` cleanly and never widen to full checkout on `.`!
         from claude_config.core.sparse_checkout import expand_file_evidence_paths
-        tracked = ['rules/guide.md', 'rules/evidence.md', 'skills/alpha/SKILL.md', 'skills/alpha/evidence.md']
+        tracked = [
+            'rules/guide.md', 'rules/evidence.md', 'shared/ev.md',
+            'skills/alpha/SKILL.md', 'skills/alpha/evidence.md', 'root.md',
+        ]
         self.assertEqual(
             expand_file_evidence_paths(['rules/guide.md'], tracked, [('rules/guide.md', 'evidence.md')]),
             ('rules/evidence.md', 'rules/guide.md'),
         )
         self.assertEqual(
+            expand_file_evidence_paths(['rules/guide.md'], tracked, [('rules/guide.md', '../shared/ev.md')]),
+            ('rules/guide.md', 'shared/ev.md'),
+        )
+        self.assertEqual(
+            expand_file_evidence_paths(['root.md'], tracked, [('root.md', '.')]),
+            ('root.md',),
+        )
+        self.assertEqual(
             expand_file_evidence_paths(['skills/alpha'], tracked, [('skills/alpha', 'evidence.md')]),
             ('skills/alpha',),
         )
+
+    def test_dirty_user_edits_and_local_branch_in_sparse_checkout_are_never_overwritten(self):
+        # P0-2 regression: local edits, untracked files, and local branches must Fail-Closed!
+        self._prepare(sparse_paths=['.agents/skills/alpha'])
+        skill = self.checkout / '.agents/skills/alpha/SKILL.md'
+        skill.write_text('USER LOCAL EDIT DO NOT DESTROY\n')
+        untracked = self.checkout / 'user-notes.txt'
+        untracked.write_text('important\n')
+        with self.assertRaises(SchemaError):
+            self._prepare(sparse_paths=['.agents/skills/alpha'])
+        self.assertEqual(skill.read_text(), 'USER LOCAL EDIT DO NOT DESTROY\n')
+        self.assertTrue(untracked.is_file())
+        # Even with a stale index.lock, user edits must NOT be wiped!
+        (self.checkout / '.git/index.lock').write_text('stale')
+        with self.assertRaises(SchemaError):
+            self._prepare(sparse_paths=['.agents/skills/beta'])
+        self.assertEqual(skill.read_text(), 'USER LOCAL EDIT DO NOT DESTROY\n')
+        self.assertTrue(untracked.is_file())
+        (self.checkout / '.git/index.lock').unlink()
+        untracked.unlink()
+        skill.write_text('alpha skill\n')
+
+        # Local branch with local commit must NOT be destroyed!
+        _run_git(self.checkout, 'checkout', '-q', '-b', 'my-local-work')
+        (self.checkout / '.agents/skills/alpha/local.txt').write_text('branch work\n')
+        _run_git(self.checkout, 'add', '.agents/skills/alpha/local.txt')
+        _run_git(self.checkout, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '-m', 'local')
+        with self.assertRaises(SchemaError):
+            self._prepare(sparse_paths=['.agents/skills/beta'])
+        self.assertEqual(_run_git(self.checkout, 'rev-parse', '--abbrev-ref', 'HEAD').stdout.strip(), 'my-local-work')
+
+    def test_concurrent_initial_publish_expands_both_sparse_subsets(self):
+        # P0-3 regression: concurrent threads fetching different sparse_paths on same nonexistent commit
+        # must end with BOTH subsets materialized (union)!
+        import threading
+        barrier = threading.Barrier(2)
+        results = {}
+        errors = []
+
+        def worker(name, sp):
+            try:
+                base_runner = _make_local_runner(self.remote_map)
+                def sync_runner(args, *, extra_env=None):
+                    out = base_runner(args, extra_env=extra_env)
+                    if 'checkout' in args and 'sparse-checkout' not in args:
+                        try:
+                            barrier.wait(timeout=10)
+                        except threading.BrokenBarrierError:
+                            pass
+                    return out
+                res = prepare_git(
+                    self.checkout, self.repo, self.commit,
+                    runner=sync_runner, state_root=self.state_root, sparse_paths=sp,
+                )
+                results[name] = res
+            except BaseException as exc:
+                errors.append((name, exc))
+
+        t1 = threading.Thread(target=worker, args=('a', ['.agents/skills/alpha']))
+        t2 = threading.Thread(target=worker, args=('b', ['.agents/skills/beta']))
+        t1.start(); t2.start()
+        t1.join(timeout=30); t2.join(timeout=30)
+        self.assertEqual(errors, [])
+        self.assertTrue((self.checkout / '.agents/skills/alpha/SKILL.md').is_file())
+        self.assertTrue((self.checkout / '.agents/skills/beta/SKILL.md').is_file())
+        self.assertEqual(
+            read_source_marker(self.checkout)['sparse_paths'],
+            ['.agents/skills/alpha', '.agents/skills/beta'],
+        )
+        verify_disposable_checkout(self.checkout, self.slug, self.commit, expected_repo=self.repo)
+
+    def test_catalog_resolver_invalidate_repo_after_sparse_expansion(self):
+        # P0-4 regression: after expanding a sparse checkout, invalidate_repo clears stale skip-worktree cache!
+        self._prepare(sparse_paths=['.agents/skills/alpha'])
+        resolver = CatalogResolver(manager=None)
+        self.assertIn('.agents/skills/beta/SKILL.md', resolver._skip_worktree_paths(self.checkout))
+        self._prepare(sparse_paths=['.agents/skills/beta'])
+        resolver.invalidate_repo(self.checkout)
+        self.assertNotIn('.agents/skills/beta/SKILL.md', resolver._skip_worktree_paths(self.checkout))
+
+    def test_trailing_space_path_preserved_and_escaped(self):
+        # P2-1 regression: tracked path with trailing space is preserved by normalize_sparse_paths
+        self.assertEqual(normalize_sparse_paths(['trailing/file ']), ('trailing/file ',))
+        self.assertEqual(escape_no_cone_pattern('trailing/file '), 'trailing/file\\ ')
 
 
 if __name__ == '__main__':

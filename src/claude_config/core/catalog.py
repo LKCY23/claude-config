@@ -17,6 +17,7 @@ from .transaction import PlanStale
 
 def git(root, *args, input=None):
     env = {key: value for key, value in os.environ.items() if not key.startswith('GIT_')}
+    env['GIT_NO_LAZY_FETCH'] = '1'
     result = subprocess.run(['git', '--no-optional-locks', '--literal-pathspecs', '-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null', '-C', str(root), *args],
                             env=env, input=input, capture_output=True, timeout=20)
     if result.returncode:
@@ -77,21 +78,43 @@ class CatalogResolver:
                 raise PlanStale('Selected resource source changed after planning') from exc
         self.guards.append(guard)
 
-    def _tracked_index(self, repository):
+    def invalidate_repo(self, repository):
+        repo_key = Path(repository).resolve()
+        self._tracked_cache.pop(repo_key, None)
+        self._skip_worktree_cache.pop(repo_key, None)
+        self._verified = {entry for entry in self._verified if entry[0] != repo_key}
+
+    def _load_index(self, repository):
         repository = Path(repository).resolve()
         cached = self._tracked_cache.get(repository)
         if cached is not None:
-            return cached
-        rows = git(repository, 'ls-files', '--stage', '-z').split(b'\0')
+            return cached, self._skip_worktree_cache[repository]
+        rows = git(repository, 'ls-files', '--stage', '-v', '-z').split(b'\0')
         index = {}
+        skipped = set()
         for row in rows:
             if not row:
                 continue
             metadata, raw_name = row.split(b'\t', 1)
-            mode, oid, stage = metadata.decode().split()
-            index.setdefault(raw_name.decode(), []).append((mode, oid, stage))
+            parts = metadata.decode().split()
+            if len(parts) == 4:
+                flag, mode, oid, stage = parts
+            else:
+                flag, mode, oid, stage = 'H', *parts
+            rel = raw_name.decode()
+            index.setdefault(rel, []).append((mode, oid, stage))
+            if flag == 'S':
+                skipped.add(rel)
+        skipped_frozen = frozenset(skipped)
         self._tracked_cache[repository] = index
-        return index
+        self._skip_worktree_cache[repository] = skipped_frozen
+        return index, skipped_frozen
+
+    def _tracked_index(self, repository):
+        return self._load_index(repository)[0]
+
+    def _skip_worktree_paths(self, repository):
+        return self._load_index(repository)[1]
 
     def _verify_repo_blobs(self, repository, requests):
         if not requests:
@@ -112,22 +135,6 @@ class CatalogResolver:
             contents[oid] = content
         for files, name, _, oid in requests:
             require(contents[oid] == files[name], 'Resource content differs from its pinned Git object')
-
-    def _skip_worktree_paths(self, repository):
-        repository = Path(repository).resolve()
-        cached = self._skip_worktree_cache.get(repository)
-        if cached is not None:
-            return cached
-        raw = git(repository, 'ls-files', '-v', '-z')
-        skipped = set()
-        for entry in raw.split(b'\0'):
-            if not entry or len(entry) < 3 or entry[1:2] != b' ':
-                continue
-            if entry[:1] == b'S':
-                skipped.add(entry[2:].decode('utf-8'))
-        result = frozenset(skipped)
-        self._skip_worktree_cache[repository] = result
-        return result
 
     def _catalog(self, alias):
         if alias in self.loaded:

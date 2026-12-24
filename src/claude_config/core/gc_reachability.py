@@ -81,6 +81,7 @@ DEFAULT_RELEASE_GRACE_DAYS = 7
 def git_readonly(root, *args, text=True, input=None):
     """Run Git in strict read-only mode so `.git/index` is never refreshed or locked."""
     env = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
+    env['GIT_NO_LAZY_FETCH'] = '1'
     return subprocess.run(
         [
             'git',
@@ -567,10 +568,16 @@ def verify_disposable_checkout(checkout_dir, expected_slug, expected_commit, *, 
         expected_regular = {k: v for k, v in tracked_regular.items() if k in actual_h}
         expected_symlinks = {k: v for k, v in tracked_symlinks.items() if k in actual_h}
         expected_submodules = tracked_submodules & actual_h
+        allowed_sparse_dirs = set()
+        for rel in actual_h:
+            parts = rel.split('/')
+            for idx in range(1, len(parts)):
+                allowed_sparse_dirs.add('/'.join(parts[:idx]))
     else:
         expected_regular = tracked_regular
         expected_symlinks = tracked_symlinks
         expected_submodules = tracked_submodules
+        allowed_sparse_dirs = None
 
     disk_entries = []
     seen_regular = set()
@@ -603,6 +610,8 @@ def verify_disposable_checkout(checkout_dir, expected_slug, expected_commit, *, 
                     raise ValueError(f'checkout contains populated submodule directory: {rel}')
                 disk_entries.append(['submodule', rel])
                 continue
+            if allowed_sparse_dirs is not None and rel not in allowed_sparse_dirs:
+                raise ValueError(f'unexpected directory in sparse checkout: {rel}')
             kept_dirs.append(d)
         dirs[:] = kept_dirs
 

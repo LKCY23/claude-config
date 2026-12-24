@@ -279,15 +279,19 @@ def _fetch_one(manager, alias, release, source_map, catalogs, commit, report, al
                 if key not in prepared:
                     progress(f"准备外部资源源 ({len(prepared) + 1}): {ext_repo}@{ext_commit[:8]}")
                     prepare(Path(root_str), ext_repo, ext_commit, sparse_paths=sparse, evidence_pairs=ev_pairs)
+                    resolver.invalidate_repo(Path(root_str))
                     prepared.add(key)
             for root_str, sub_repo, sub_commit in submodule_items:
                 key = (root_str, sub_repo, sub_commit, None)
                 if key not in prepared:
                     progress(f"准备外部资源源 ({len(prepared) + 1}): {sub_repo}@{sub_commit[:8]}")
                     prepare(Path(root_str), sub_repo, sub_commit, sparse_paths=None)
+                    resolver.invalidate_repo(Path(root_str))
                     prepared.add(key)
             progress(f'校验受影响 Profile 与依赖完整性 ({agent})')
-            resolver.resolve(profile, selected=selected, source_only=True)
+            fresh_resolver = CatalogResolver(preview)
+            fresh_resolver.catalogs = candidate
+            fresh_resolver.resolve(profile, selected=selected, source_only=True)
             impacts.append({'profile': path.relative_to(manager.root).as_posix(), 'resources': sorted(selected)})
     with storage_lock(manager.state_root, exclusive=False):
         directory = _private_path(manager.state_root / 'releases' / target['repo'].replace('/', '--') / release)

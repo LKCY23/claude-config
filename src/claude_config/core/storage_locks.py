@@ -22,6 +22,7 @@ import re
 import stat
 import uuid
 
+from .gc_trash import is_macos_finder_ds_store
 from .journal import current_owner, owner_status, validate_owner
 from .merge import fingerprint
 from .schema import closed
@@ -503,6 +504,8 @@ def inspect_leases(state_root, *, now=None):
         return result
 
     for entry in entries:
+        if is_macos_finder_ds_store(entry):
+            continue
         if entry.is_symlink() or not entry.is_file() or not entry.name.endswith('.json') or not _LEASE_ID_RE.fullmatch(entry.stem):
             result['blockers'].append({
                 'code': 'corrupt_storage_lease',

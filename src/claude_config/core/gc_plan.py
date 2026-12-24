@@ -35,6 +35,7 @@ from .gc_trash import (
     TrashTransaction,
     directory_content_sha256,
     inspect_trash_transactions,
+    is_macos_finder_ds_store,
     resume_trash_transaction,
 )
 from .journal import owner_status, read_journal, reconciliation, validate_owner
@@ -65,11 +66,14 @@ DEFAULT_COMPRESS_AFTER_REPORTS = 5
 DEFAULT_KEEP_RUNS = 10
 DEFAULT_KEEP_RELEASES = 2
 
-VALID_ONLY_CATEGORIES = ('reports', 'runs', 'sources', 'trash')
+VALID_ONLY_CATEGORIES = ('reports', 'runs', 'sources', 'baselines', 'trash')
 DEFAULT_ACTIVE_CATEGORIES = ('reports', 'runs', 'trash')
-GC_WRITE_ENABLED_CATEGORIES = frozenset(('reports', 'runs', 'gc_trash', 'sources', 'releases'))
+GC_WRITE_ENABLED_CATEGORIES = frozenset(('reports', 'runs', 'gc_trash', 'sources', 'releases', 'baselines'))
 _COMMIT_RE = re.compile(r'^[0-9a-f]{40}$')
 _RUN_ID_RE = re.compile(r'^[0-9a-f]{32}$')
+_BASELINE_BIN_RE = re.compile(r'^[0-9a-f]{64}\.bin$')
+_BASELINE_PATH_REF_RE = re.compile(r'(?:^|[/\\])resource-baselines[/\\]([0-9a-f]{64})\.bin$', re.IGNORECASE)
+_BASELINE_TEXT_REF_RE = re.compile(r'resource-baselines[/\\]([0-9a-f]{64})\.bin', re.IGNORECASE)
 
 
 def normalize_only_categories(only, *, include_unreferenced_sources=False):
@@ -187,6 +191,8 @@ def _inspect_reports(state_root, *, keep_reports, max_report_age_days, compress_
 
     by_id = {}
     for entry in sorted(reports_dir.iterdir(), key=lambda p: p.name):
+        if is_macos_finder_ds_store(entry):
+            continue
         if entry.is_symlink():
             warnings.append({
                 'code': 'symlink_skipped',
@@ -489,6 +495,8 @@ def _load_reconciliations(state_root):
         return pairs, protected_ids, blockers
 
     for entry in sorted(rec_dir.iterdir(), key=lambda p: p.name):
+        if is_macos_finder_ds_store(entry):
+            continue
         if entry.is_symlink() or not entry.is_file() or not entry.name.endswith('.json'):
             blockers.append({
                 'code': 'corrupt_run_reconciliation',
@@ -786,6 +794,13 @@ def _inspect_runs(state_root, *, keep_runs, selected, global_root=None):
     unknown_entries = []
 
     for entry in sorted(runs_dir.iterdir(), key=lambda p: p.name):
+        if is_macos_finder_ds_store(entry):
+            warnings.append({
+                'code': 'macos_ds_store_ignored',
+                'path': ['gc', 'runs', entry.name],
+                'reason': '忽略 runs 中的 macOS Finder .DS_Store 隐藏文件（已通过 Bud1 魔数校验，未自动删除）。',
+            })
+            continue
         if entry.is_symlink() or not entry.is_dir() or not _RUN_ID_RE.fullmatch(entry.name):
             unknown_entries.append(entry.name)
             corrupt_runs[entry.name] = 'non_standard_or_symlink'
@@ -1025,15 +1040,22 @@ def _inspect_runs(state_root, *, keep_runs, selected, global_root=None):
             else:
                 # Confirmed missing on disk: report broken_recovery_chain, keep current protected, block sources
                 overview['broken_recovery_chains'].append({'from': current, 'missing_run': dep})
+                rec_info = valid_runs[current].get('reconciled')
+                reconciled_hint = ''
+                if isinstance(rec_info, dict) and rec_info.get('outcome') == 'preserved_later_verified_management':
+                    reconciled_hint = (
+                        f'（{current} 已完成历史核对 preserved_later_verified_management；'
+                        f'若确认无需保留该历史失败记录，可人工归档 runs/{current} 与 run-reconciliations/{current}.json 后重跑 GC）'
+                    )
                 warnings.append({
                     'code': 'broken_recovery_chain',
                     'path': ['gc', 'runs', current],
-                    'reason': f'保留运行 {current} 引用的历史运行 {dep} 已不存在（恢复链残缺）；保留 {current} 并保守阻断 sources 清理。',
+                    'reason': f'保留运行 {current} 引用的历史运行 {dep} 已不存在（恢复链残缺）；保留 {current} 并保守阻断 sources 与 baselines 清理。{reconciled_hint}',
                 })
                 sources_blocked_reasons.append({
                     'code': 'missing_run_dependency_for_reachability',
                     'path': ['gc', 'runs', dep],
-                    'reason': f'保留运行 {current} 依赖的历史运行 {dep} 缺失，无法证明其历史配置引用，阻断 sources 清理。',
+                    'reason': f'保留运行 {current} 依赖的历史运行 {dep} 缺失，无法证明其历史配置引用，阻断 sources 与 baselines 清理。{reconciled_hint}',
                 })
 
     overview['retained'] = len([rid for rid in retained if rid in valid_runs])
@@ -1141,7 +1163,353 @@ def _inspect_sources_readonly(state_root):
     return overview
 
 
-def build_gc_plan(
+def _scan_strings_for_baselines(obj, reachable_shas):
+    """Recursively extract referenced <64-hex>.bin baseline digests from structured JSON/journal data."""
+    if isinstance(obj, str):
+        if _BASELINE_BIN_RE.fullmatch(obj):
+            reachable_shas.add(obj[:-4].lower())
+        else:
+            m = _BASELINE_PATH_REF_RE.search(obj)
+            if m is not None:
+                reachable_shas.add(m.group(1).lower())
+            elif 'resource-baselines' in obj:
+                for m2 in _BASELINE_TEXT_REF_RE.finditer(obj):
+                    reachable_shas.add(m2.group(1).lower())
+    elif isinstance(obj, dict):
+        for v in obj.values():
+            _scan_strings_for_baselines(v, reachable_shas)
+    elif isinstance(obj, list):
+        for v in obj:
+            _scan_strings_for_baselines(v, reachable_shas)
+
+
+def _is_managed_op(op, state_root):
+    owner = op.get('owner')
+    if owner in ('managed-baseline', 'app-managed-baseline', 'profile-managed-state', 'app-managed-state'):
+        return True
+    op_path = op.get('path')
+    if not isinstance(op_path, str):
+        return False
+    p = Path(op_path)
+    for sub in ('managed', 'managed-apps'):
+        sub_lex = state_root / sub
+        try:
+            if p.is_relative_to(sub_lex):
+                return True
+        except ValueError:
+            pass
+        try:
+            if sub_lex.exists() and p.resolve().is_relative_to(sub_lex.resolve()):
+                return True
+        except OSError:
+            pass
+    return False
+
+
+def _plan_baselines_gc(
+    state_root,
+    *,
+    surviving_runs,
+    upstream_blockers,
+    selected,
+    has_pending_trash,
+    trash_blockers,
+    trash_selected,
+    has_resumable_trash,
+):
+    """Build a Fail-Closed reachability set and single batched action for orphaned resource-baselines/*.bin."""
+    overview = {
+        'checked': True,
+        'total': 0,
+        'reachable': 0,
+        'orphans': 0,
+        'orphan_bytes': 0,
+        'unknown_or_corrupt': 0,
+        'write_enabled': True,
+        'selected': bool(selected),
+        'note': '按当前管理态、全部存活 runs（含 .before 备份）与 resource-reviews 执行 Fail-Closed 可达性校验，批次清理孤立 .bin。',
+    }
+    actions = []
+    warnings = []
+    blockers = []
+    root_fingerprints = {}
+    reachable_shas = set()
+    targets = []
+
+    for blk in (upstream_blockers or ()):
+        blockers.append(dict(blk))
+
+    if selected and has_pending_trash:
+        if trash_blockers:
+            for blk in trash_blockers:
+                blockers.append(dict(blk))
+        elif trash_selected and has_resumable_trash:
+            warnings.append({
+                'code': 'pending_gc_trash_defers_baselines',
+                'path': ['gc', 'baselines'],
+                'reason': '存在待收尾的 .gc-trash 事务；本次仅先续删残留事务，完成后再规划新的 baselines 清理。',
+            })
+            overview['deferred_by_trash'] = True
+            return {
+                'actions': [],
+                'targets': [],
+                'overview': overview,
+                'warnings': warnings,
+                'blockers': [],
+                'root_fingerprints': {},
+            }
+        else:
+            blockers.append({
+                'code': 'pending_gc_trash_blocks_baselines',
+                'path': ['gc', 'baselines'],
+                'reason': '存在未完成的 .gc-trash 事务；请先运行 claude-config gc --only trash 完成或排查残留事务，再规划 baselines 清理。',
+            })
+
+    # Root 1: current managed/*.json & managed-apps/*.json
+    for sub in ('managed', 'managed-apps'):
+        mdir = state_root / sub
+        if mdir.is_symlink():
+            blockers.append({
+                'code': f'symlink_{sub}_dir',
+                'path': ['gc', sub],
+                'reason': f'{sub} 目录是符号链接，已阻断 baselines 清理。',
+            })
+            continue
+        if mdir.exists() and not mdir.is_dir():
+            blockers.append({
+                'code': f'invalid_{sub}_dir',
+                'path': ['gc', sub],
+                'reason': f'{sub} 路径不是目录，已阻断 baselines 清理。',
+            })
+            continue
+        if not mdir.is_dir():
+            continue
+        try:
+            entries = sorted(mdir.iterdir(), key=lambda p: p.name)
+        except OSError as exc:
+            blockers.append({
+                'code': f'unreadable_{sub}_dir',
+                'path': ['gc', sub],
+                'reason': f'无法读取 {sub} 目录（{exc}），已阻断 baselines 清理。',
+            })
+            continue
+        for entry in entries:
+            if is_macos_finder_ds_store(entry):
+                continue
+            if entry.is_symlink():
+                blockers.append({
+                    'code': f'symlink_{sub}_file',
+                    'path': ['gc', sub, entry.name],
+                    'reason': f'{sub}/{entry.name} 是符号链接，已阻断 baselines 清理。',
+                })
+                continue
+            if not entry.is_file() or not entry.name.endswith('.json'):
+                continue
+            try:
+                raw = entry.read_bytes()
+                doc = parse_json(raw)
+                _validate_managed_state_doc(sub, doc)
+                root_fingerprints[f'baselines:{sub}/{entry.name}'] = hashlib.sha256(raw).hexdigest()
+                _scan_strings_for_baselines(doc, reachable_shas)
+            except (OSError, ValueError, TypeError) as exc:
+                blockers.append({
+                    'code': f'corrupt_{sub}_file',
+                    'path': ['gc', sub, entry.name],
+                    'reason': f'{sub}/{entry.name} JSON 损坏或 schema 校验失败（{exc}），已阻断 baselines 清理。',
+                })
+
+    # Root 2: ALL surviving runs (journal operations + managed/managed-apps `.before` backups)
+    for run_info in sorted((surviving_runs or []), key=lambda r: r['run_id']):
+        rid = run_info['run_id']
+        run_dir = Path(run_info['dir']).resolve()
+        journal = run_info['journal']
+        ops = journal.get('operations', [])
+        _scan_strings_for_baselines(ops, reachable_shas)
+        for op in ops:
+            if not isinstance(op, dict) or op.get('status') == 'planned':
+                continue
+            if not _is_managed_op(op, state_root):
+                continue
+            before = op.get('before')
+            if not isinstance(before, dict) or not before.get('exists'):
+                continue
+            backup_raw = op.get('backup')
+            if not isinstance(backup_raw, str) or not backup_raw:
+                blockers.append({
+                    'code': 'corrupt_retained_run_backup',
+                    'path': ['gc', 'runs', rid],
+                    'reason': f'存活运行 {rid} 的管理态变更缺少 .before 备份路径，已阻断 baselines 清理。',
+                })
+                continue
+            backup_path = Path(backup_raw)
+            if not backup_path.is_absolute():
+                backup_path = run_dir / backup_path
+            try:
+                if backup_path.is_symlink() or not backup_path.is_file():
+                    raise ValueError('backup file missing or symlink')
+                if backup_path.parent.resolve() != run_dir:
+                    raise ValueError('backup file escapes run directory')
+                raw = backup_path.read_bytes()
+                actual_sha = hashlib.sha256(raw).hexdigest()
+                if actual_sha != before.get('sha256'):
+                    raise ValueError('backup sha256 mismatch')
+                doc = parse_json(raw)
+                _scan_strings_for_baselines(doc, reachable_shas)
+                root_fingerprints[f'baselines:run:{rid}:{backup_path.name}'] = actual_sha
+            except (OSError, ValueError, TypeError) as exc:
+                blockers.append({
+                    'code': 'corrupt_retained_run_backup',
+                    'path': ['gc', 'runs', rid],
+                    'reason': f'存活运行 {rid} 的管理态 .before 备份校验失败（{exc}），已阻断 baselines 清理。',
+                })
+
+    # Root 3: resource-reviews/ defensive scan
+    reviews_dir = state_root / 'resource-reviews'
+    if reviews_dir.is_symlink():
+        blockers.append({
+            'code': 'symlink_resource_reviews_dir',
+            'path': ['gc', 'resource-reviews'],
+            'reason': 'resource-reviews 目录是符号链接，已阻断 baselines 清理。',
+        })
+    elif reviews_dir.exists() and not reviews_dir.is_dir():
+        blockers.append({
+            'code': 'invalid_resource_reviews_dir',
+            'path': ['gc', 'resource-reviews'],
+            'reason': 'resource-reviews 路径不是目录，已阻断 baselines 清理。',
+        })
+    elif reviews_dir.is_dir():
+        review_fps = []
+        try:
+            def _raise_walk_err(exc):
+                raise exc
+            for parent, dirs, files in os.walk(reviews_dir, followlinks=False, onerror=_raise_walk_err):
+                parent_path = Path(parent)
+                dirs.sort()
+                files.sort()
+                for d in dirs:
+                    if (parent_path / d).is_symlink():
+                        raise ValueError(f'symlink directory in resource-reviews: {d}')
+                for fn in files:
+                    fpath = parent_path / fn
+                    if is_macos_finder_ds_store(fpath):
+                        continue
+                    if fpath.is_symlink() or not fpath.is_file():
+                        raise ValueError(f'symlink or non-regular file in resource-reviews: {fn}')
+                    st = fpath.lstat()
+                    rel = fpath.relative_to(reviews_dir).as_posix()
+                    review_fps.append([rel, st.st_size, _file_sha256(fpath)])
+                    if fpath.suffix.lower() in ('.json', '.yaml', '.yml', '.txt', '.md') and st.st_size <= MAX_REPORT_DECOMPRESS_BYTES:
+                        txt = fpath.read_text(encoding='utf-8', errors='ignore')
+                        for m in _BASELINE_TEXT_REF_RE.finditer(txt):
+                            reachable_shas.add(m.group(1).lower())
+            if review_fps:
+                root_fingerprints['baselines:resource-reviews'] = fingerprint(review_fps)
+        except (OSError, ValueError) as exc:
+            blockers.append({
+                'code': 'unreadable_resource_reviews',
+                'path': ['gc', 'resource-reviews'],
+                'reason': f'无法安全检查 resource-reviews 目录（{exc}），已阻断 baselines 清理。',
+            })
+
+    # Scan resource-baselines/
+    baselines_dir = state_root / 'resource-baselines'
+    if baselines_dir.is_symlink():
+        blockers.append({
+            'code': 'symlink_resource_baselines_dir',
+            'path': ['gc', 'resource-baselines'],
+            'reason': 'resource-baselines 目录是符号链接，已阻断 baselines 清理。',
+        })
+    elif baselines_dir.exists() and not baselines_dir.is_dir():
+        blockers.append({
+            'code': 'invalid_resource_baselines_dir',
+            'path': ['gc', 'resource-baselines'],
+            'reason': 'resource-baselines 路径不是目录，已阻断 baselines 清理。',
+        })
+    elif baselines_dir.is_dir():
+        try:
+            entries = sorted(baselines_dir.iterdir(), key=lambda p: p.name)
+        except OSError as exc:
+            blockers.append({
+                'code': 'unreadable_resource_baselines_dir',
+                'path': ['gc', 'resource-baselines'],
+                'reason': f'无法读取 resource-baselines 目录（{exc}），已阻断 baselines 清理。',
+            })
+            entries = []
+        for entry in entries:
+            if is_macos_finder_ds_store(entry):
+                continue
+            if entry.is_symlink() or not entry.is_file() or not _BASELINE_BIN_RE.fullmatch(entry.name):
+                overview['unknown_or_corrupt'] += 1
+                warnings.append({
+                    'code': 'unknown_baseline_entry',
+                    'path': ['gc', 'resource-baselines', entry.name],
+                    'reason': f'resource-baselines/{entry.name} 不是标准 64 位 SHA-256 .bin 文件或为符号链接，永久保护。',
+                })
+                continue
+            overview['total'] += 1
+            stem = entry.stem.lower()
+            if stem in reachable_shas:
+                overview['reachable'] += 1
+                continue
+            try:
+                actual_sha = _file_sha256(entry)
+                size = entry.lstat().st_size
+            except OSError as exc:
+                overview['unknown_or_corrupt'] += 1
+                warnings.append({
+                    'code': 'corrupt_resource_baseline',
+                    'path': ['gc', 'resource-baselines', entry.name],
+                    'reason': f'不可达资源基线 resource-baselines/{entry.name} 无法读取（{exc}），已保护不删。',
+                })
+                continue
+            if actual_sha != stem:
+                overview['unknown_or_corrupt'] += 1
+                warnings.append({
+                    'code': 'corrupt_resource_baseline',
+                    'path': ['gc', 'resource-baselines', entry.name],
+                    'reason': f'不可达资源基线 resource-baselines/{entry.name} 内容 SHA-256 与文件名不匹配，已保护不删，请人工核查。',
+                })
+                continue
+            targets.append((f'resource-baselines/{entry.name}', str(entry.resolve()), size, stem))
+
+    targets.sort(key=lambda item: item[0])
+    total_orphan_bytes = sum(item[2] for item in targets)
+    overview['orphans'] = len(targets)
+    overview['orphan_bytes'] = total_orphan_bytes
+
+    # Deduplicate blockers
+    unique_blockers = []
+    seen_blk = set()
+    for blk in blockers:
+        key = (blk.get('code'), tuple(blk.get('path', ())), blk.get('reason'))
+        if key not in seen_blk:
+            seen_blk.add(key)
+            unique_blockers.append(blk)
+
+    if selected and not unique_blockers and targets:
+        targets_digest = fingerprint([[rel, size, sha] for rel, _, size, sha in targets])
+        actions.append({
+            'category': 'baselines',
+            'action': 'delete_batch',
+            'relative_path': 'resource-baselines',
+            'path': str(baselines_dir.resolve()),
+            'count': len(targets),
+            'logical_bytes': total_orphan_bytes,
+            'fingerprint': targets_digest,
+            'sample_paths': [rel for rel, _, _, _ in targets[:5]],
+        })
+
+    return {
+        'actions': actions,
+        'targets': targets if (selected and not unique_blockers) else [],
+        'overview': overview,
+        'warnings': warnings,
+        'blockers': unique_blockers if selected else [],
+        'root_fingerprints': root_fingerprints,
+    }
+
+
+def _build_gc_plan_internal(
     state_root,
     *,
     keep_reports=DEFAULT_KEEP_REPORTS,
@@ -1156,7 +1524,7 @@ def build_gc_plan(
     config_dir=None,
     machine_path=None,
 ):
-    """Compute a strictly read-only GC plan with action-bound canonical plan_id."""
+    """Compute a strictly read-only GC plan plus internal non-persisted execution targets."""
     if keep_reports < 0 or max_report_age_days < 0 or keep_runs < 0 or keep_releases < 0:
         raise ValueError('保留数量和天数参数不能为负数。')
     selected_categories = normalize_only_categories(
@@ -1351,6 +1719,40 @@ def build_gc_plan(
         }
     if sources_blocked_reasons:
         sources_overview['blocked_reasons'] = sources_blocked_reasons
+
+    baseline_actions = []
+    baseline_targets = []
+    baseline_warnings = []
+    baseline_blockers = []
+    if 'baselines' in selected_set:
+        bl_plan = _plan_baselines_gc(
+            state_root,
+            surviving_runs=runs_meta.get('surviving_runs', []),
+            upstream_blockers=sources_blocked_reasons,
+            selected=True,
+            has_pending_trash=has_pending_trash,
+            trash_blockers=trash_info['blockers'],
+            trash_selected='trash' in selected_set,
+            has_resumable_trash=bool(trash_info['resumable']),
+        )
+        baseline_actions = bl_plan['actions']
+        baseline_targets = bl_plan['targets']
+        baselines_overview = bl_plan['overview']
+        baseline_warnings.extend(bl_plan['warnings'])
+        baseline_blockers.extend(bl_plan['blockers'])
+        reachability_roots.update(bl_plan['root_fingerprints'])
+    else:
+        baselines_overview = {
+            'checked': False,
+            'total': 0,
+            'reachable': 0,
+            'orphans': 0,
+            'orphan_bytes': 0,
+            'unknown_or_corrupt': 0,
+            'write_enabled': True,
+            'selected': False,
+            'note': '未启用资源基线清理；可加 --only baselines 检查并清理不可达的 resource-baselines/*.bin。',
+        }
 
     if 'trash' in selected_set:
         # Unified protection guard: compute transitive dependencies from ALL surviving runs,
@@ -1585,17 +1987,17 @@ def build_gc_plan(
             })
 
     actions = sorted(
-        [*report_actions, *run_actions, *source_actions, *trash_actions],
+        [*report_actions, *run_actions, *source_actions, *baseline_actions, *trash_actions],
         key=lambda row: (row['category'], row['action'], row['relative_path']),
     )
     blockers = []
     seen_blockers = set()
-    for blk in (*report_blockers, *run_blockers, *source_blockers, *trash_blockers):
+    for blk in (*report_blockers, *run_blockers, *source_blockers, *baseline_blockers, *trash_blockers):
         bkey = (blk.get('code'), tuple(blk.get('path', ())))
         if bkey not in seen_blockers:
             seen_blockers.add(bkey)
             blockers.append(blk)
-    warnings = [*report_warnings, *run_warnings, *source_warnings, *trash_warnings]
+    warnings = [*report_warnings, *run_warnings, *source_warnings, *baseline_warnings, *trash_warnings]
     for item in storage.get('other_directory_details', []):
         if item.get('stale'):
             warnings.append({
@@ -1685,16 +2087,28 @@ def build_gc_plan(
         elif row['action'] == 'delete' and row['category'] == 'releases':
             delete_bytes += row['logical_bytes']
             reason = f'发布记录超出最近 {keep_releases} 个与 7 天宽限期且未被任何当前或历史可恢复配置引用，纳入事务化清理计划。'
+        elif row['action'] == 'delete_batch' and row['category'] == 'baselines':
+            delete_bytes += row['logical_bytes']
+            samples = ', '.join(row.get('sample_paths', [])[:3])
+            sample_note = f'（样例：{samples}）' if samples else ''
+            reason = (
+                f"共 {row['count']} 个不可达资源基线 .bin 文件（{format_bytes(row['logical_bytes'])}）"
+                f"未被当前管理态、存活 runs 或 resource-reviews 引用，且 SHA-256 与文件名一致，纳入批次清理计划{sample_note}。"
+            )
         elif row['action'] == 'resume_purge':
             resume_purge_bytes += row['logical_bytes']
             reason = f"已完成 4 象限崩溃对账且持有进程已退出，纳入显式续删计划（.gc-trash/{row['tx_id']}）。"
         else:
             delete_bytes += row['logical_bytes']
             reason = '纳入显式清理计划。'
+        before_summary = {'logical_bytes': row['logical_bytes'], 'sha256': row['fingerprint']}
+        if row['action'] == 'delete_batch':
+            before_summary['count'] = row['count']
+            before_summary['sample_paths'] = row.get('sample_paths', [])
         decisions.append({
             'path': ['gc', row['category'], row['relative_path']],
             'before_exists': True,
-            'before': {'logical_bytes': row['logical_bytes'], 'sha256': row['fingerprint']},
+            'before': before_summary,
             'incoming_exists': False,
             'incoming': None,
             'after_exists': row['action'] == 'compress',
@@ -1704,21 +2118,25 @@ def build_gc_plan(
             'policy_origin': 'run_default',
             'reason': reason,
         })
-        results.append({
+        result_entry = {
             'path': row['path'],
             'owner': f"gc:{row['category']}",
             'action': row['action'],
             'status': 'planned',
-        })
+        }
+        if row['action'] == 'delete_batch':
+            result_entry['planned_count'] = row['count']
+        results.append(result_entry)
 
     report_delete_count = sum(1 for row in actions if row['category'] == 'reports' and row['action'] == 'delete')
     compress_count = sum(1 for row in actions if row['action'] == 'compress')
     run_delete_count = sum(1 for row in actions if row['category'] == 'runs' and row['action'] == 'delete')
     source_delete_count = sum(1 for row in actions if row['category'] == 'sources' and row['action'] == 'delete')
     release_delete_count = sum(1 for row in actions if row['category'] == 'releases' and row['action'] == 'delete')
+    baseline_delete_count = sum(row.get('count', 0) for row in actions if row['category'] == 'baselines' and row['action'] == 'delete_batch')
     resume_count = sum(1 for row in actions if row['action'] == 'resume_purge')
 
-    return {
+    plan = {
         'operation': 'gc',
         'plan_id': plan_id,
         'ready': not blockers,
@@ -1730,15 +2148,16 @@ def build_gc_plan(
         'storage': storage,
         'gc': {
             'policy': policy,
-            'phase': '1A+1B+1C+1D',
+            'phase': '1A+1B+1C+1D+2-baselines',
             'write_enabled_categories': sorted(GC_WRITE_ENABLED_CATEGORIES),
             'actions': actions,
             'counts': {
-                'delete': report_delete_count + run_delete_count + source_delete_count + release_delete_count,
+                'delete': report_delete_count + run_delete_count + source_delete_count + release_delete_count + baseline_delete_count,
                 'delete_reports': report_delete_count,
                 'delete_runs': run_delete_count,
                 'delete_sources': source_delete_count,
                 'delete_releases': release_delete_count,
+                'delete_baselines': baseline_delete_count,
                 'compress': compress_count,
                 'resume_purge': resume_count,
                 'kept_reports': len(kept_reports),
@@ -1750,10 +2169,45 @@ def build_gc_plan(
             'reclaimed_bytes': 0,
             'runs_overview': runs_overview,
             'sources_overview': sources_overview,
+            'baselines_overview': baselines_overview,
             'pending_transactions': trash_info['snapshots'],
             'warnings': warnings,
         },
     }
+    return plan, {'baseline_targets': baseline_targets}
+
+
+def build_gc_plan(
+    state_root,
+    *,
+    keep_reports=DEFAULT_KEEP_REPORTS,
+    max_report_age_days=DEFAULT_MAX_REPORT_AGE_DAYS,
+    compress_reports=False,
+    keep_runs=DEFAULT_KEEP_RUNS,
+    include_unreferenced_sources=False,
+    keep_releases=DEFAULT_KEEP_RELEASES,
+    only=None,
+    now=None,
+    global_root=None,
+    config_dir=None,
+    machine_path=None,
+):
+    """Compute a strictly read-only GC plan with action-bound canonical plan_id."""
+    plan, _ = _build_gc_plan_internal(
+        state_root,
+        keep_reports=keep_reports,
+        max_report_age_days=max_report_age_days,
+        compress_reports=compress_reports,
+        keep_runs=keep_runs,
+        include_unreferenced_sources=include_unreferenced_sources,
+        keep_releases=keep_releases,
+        only=only,
+        now=now,
+        global_root=global_root,
+        config_dir=config_dir,
+        machine_path=machine_path,
+    )
+    return plan
 
 
 def _compress_report_atomic(
@@ -1882,7 +2336,7 @@ def execute_gc_plan(
         global_root = private_dir(Path(global_root))
 
     with interruption_handlers(), lock(global_root / 'execution.lock'), lock(locks_dir / 'execution.lock'), storage_lock(state_root, exclusive=True):
-        plan = build_gc_plan(
+        plan, internal = _build_gc_plan_internal(
             state_root,
             keep_reports=keep_reports,
             max_report_age_days=max_report_age_days,
@@ -1918,6 +2372,7 @@ def execute_gc_plan(
             'deleted_runs': 0,
             'deleted_sources': 0,
             'deleted_releases': 0,
+            'deleted_baselines': 0,
             'compressed': 0,
             'resumed_purges': 0,
         }
@@ -1928,6 +2383,7 @@ def execute_gc_plan(
 
         report_actions = [row for row in plan['gc']['actions'] if row['category'] == 'reports']
         run_actions = [row for row in plan['gc']['actions'] if row['category'] == 'runs']
+        baseline_actions = [row for row in plan['gc']['actions'] if row['category'] == 'baselines']
         source_actions = [row for row in plan['gc']['actions'] if row['category'] in ('sources', 'releases')]
         trash_actions = [row for row in plan['gc']['actions'] if row['category'] == 'gc_trash']
 
@@ -2294,5 +2750,56 @@ def execute_gc_plan(
                         res_row['durability'] = 'sync_failed'
                 raise
             tx_src_record['status'] = 'completed'
+
+        # 5. Baselines (batched content-addressed .bin deletion; per-file verify before unlink + single final fsync)
+        if baseline_actions:
+            baselines_dir = state_root / 'resource-baselines'
+            baseline_targets = internal.get('baseline_targets') or []
+            row = baseline_actions[0]
+            res_row = None
+            for _rel_path, abs_path, expected_size, expected_sha in baseline_targets:
+                target = Path(abs_path)
+                _ensure_within(baselines_dir, target)
+                if target.is_symlink() or not target.is_file():
+                    raise PlanStale(
+                        'Resource baseline target disappeared or became symlink during GC execution',
+                        path=target,
+                        expected=expected_sha,
+                        actual=None,
+                        phase='execution',
+                    )
+                actual_sha = _file_sha256(target)
+                if actual_sha != expected_sha:
+                    raise PlanStale(
+                        'Resource baseline file changed during GC execution',
+                        path=target,
+                        expected=expected_sha,
+                        actual=actual_sha,
+                        phase='execution',
+                    )
+                if res_row is None:
+                    res_row = {
+                        'path': row['path'],
+                        'owner': 'gc:baselines',
+                        'action': 'delete_batch',
+                        'status': 'started',
+                        'durability': 'unconfirmed',
+                        'planned_count': row['count'],
+                        'deleted_count': 0,
+                    }
+                    results.append(res_row)
+                target.unlink()
+                res_row['deleted_count'] += 1
+                plan['gc']['reclaimed_bytes'] += expected_size
+                plan['gc']['executed']['deleted'] += 1
+                plan['gc']['executed']['deleted_baselines'] += 1
+            if res_row is not None:
+                try:
+                    sync_directory(baselines_dir)
+                except OSError:
+                    res_row['durability'] = 'sync_failed'
+                    raise
+                res_row['status'] = 'applied'
+                res_row.pop('durability', None)
 
         return plan
